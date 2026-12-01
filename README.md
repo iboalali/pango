@@ -73,6 +73,10 @@ renderer), per frame:
 With software rendering on half a CPU core it saves about 3 ms of CPU per frame (20.5 →
 17.8 ms); there the rest is rendering, not text.
 
+The programs behind these numbers, including the tile demo, are in
+[`shape-cache-demo/`](shape-cache-demo/); its README explains each of them and how to run
+them against this build.
+
 ## How it was checked
 
 - Pango's test suite: same result as unmodified `main` (one font test, `test-font`, fails
@@ -85,7 +89,8 @@ With software rendering on half a CPU core it saves about 3 ms of CPU per frame 
   without telling the layout; `pango_layout_copy`; and `pango_font_map_changed`. Texts
   cover Latin with ligatures, long words, Arabic, Hebrew mixed with Latin, Devanagari,
   CJK, emoji sequences, tabs, several paragraphs, markup with letter spacing and fonts,
-  and soft hyphens. 6840 of 6840 layouts match.
+  and soft hyphens. 6840 of 6840 layouts match
+  ([`shape-cache-demo/examples/pango_cache_check.rs`](shape-cache-demo/examples/pango_cache_check.rs)).
 - Negative controls: builds where a setter wrongly keeps the cache fail the check
   (context changes: 522 differences, font: 156, auto-dir: 6, single-paragraph mode: 3).
 

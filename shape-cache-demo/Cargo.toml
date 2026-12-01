@@ -1,0 +1,13 @@
+[package]
+name = "shape-cache-demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
+relm4 = { version = "0.11", features = ["libadwaita", "macros"] }
+
+[profile.dev]
+opt-level = 1
