@@ -176,6 +176,8 @@ static void check_context_changed  (PangoLayout *layout);
 static void layout_changed  (PangoLayout *layout);
 
 static void pango_layout_clear_lines (PangoLayout *layout);
+static void pango_layout_clear_shape_cache (PangoLayout *layout);
+static void layout_lines_changed (PangoLayout *layout);
 static void pango_layout_check_lines (PangoLayout *layout);
 
 static PangoAttrList *pango_layout_get_effective_attributes (PangoLayout *layout);
@@ -254,6 +256,7 @@ pango_layout_finalize (GObject *object)
   layout = PANGO_LAYOUT (object);
 
   pango_layout_clear_lines (layout);
+  pango_layout_clear_shape_cache (layout);
   g_free (layout->log_attrs);
 
   if (layout->context)
@@ -375,7 +378,7 @@ pango_layout_set_width (PangoLayout *layout,
   if (width != layout->width)
     {
       layout->width = width;
-      layout_changed (layout);
+      layout_lines_changed (layout);
     }
 }
 
@@ -445,7 +448,7 @@ pango_layout_set_height (PangoLayout *layout,
       if (layout->ellipsize != PANGO_ELLIPSIZE_NONE &&
           !(layout->lines && layout->is_ellipsized == FALSE &&
             height < 0 && layout->line_count <= (guint) -height))
-        layout_changed (layout);
+        layout_lines_changed (layout);
     }
 }
 
@@ -493,7 +496,7 @@ pango_layout_set_wrap (PangoLayout   *layout,
       layout->wrap = wrap;
 
       if (layout->width != -1)
-        layout_changed (layout);
+        layout_lines_changed (layout);
     }
 }
 
@@ -566,7 +569,7 @@ pango_layout_set_indent (PangoLayout *layout,
   if (indent != layout->indent)
     {
       layout->indent = indent;
-      layout_changed (layout);
+      layout_lines_changed (layout);
     }
 }
 
@@ -835,7 +838,7 @@ pango_layout_set_justify (PangoLayout *layout,
       if (layout->is_ellipsized ||
           layout->is_wrapped ||
           layout->justify_last_line)
-        layout_changed (layout);
+        layout_lines_changed (layout);
     }
 }
 
@@ -881,7 +884,7 @@ pango_layout_set_justify_last_line (PangoLayout *layout,
       layout->justify_last_line = justify;
 
       if (layout->justify)
-        layout_changed (layout);
+        layout_lines_changed (layout);
     }
 }
 
@@ -984,7 +987,7 @@ pango_layout_set_alignment (PangoLayout   *layout,
   if (alignment != layout->alignment)
     {
       layout->alignment = alignment;
-      layout_changed (layout);
+      layout_lines_changed (layout);
     }
 }
 
@@ -1151,7 +1154,7 @@ pango_layout_set_ellipsize (PangoLayout        *layout,
       layout->ellipsize = ellipsize;
 
       if (layout->is_ellipsized || layout->is_wrapped)
-        layout_changed (layout);
+        layout_lines_changed (layout);
     }
 }
 
@@ -1478,14 +1481,24 @@ check_context_changed (PangoLayout *layout)
     pango_layout_context_changed (layout);
 }
 
+/* Something changed that only affects line breaking and positioning:
+ * keep the itemized and shaped text.
+ */
 static void
-layout_changed (PangoLayout *layout)
+layout_lines_changed (PangoLayout *layout)
 {
   layout->serial++;
   if (layout->serial == 0)
     layout->serial++;
 
   pango_layout_clear_lines (layout);
+}
+
+static void
+layout_changed (PangoLayout *layout)
+{
+  layout_lines_changed (layout);
+  pango_layout_clear_shape_cache (layout);
 }
 
 /**
@@ -3224,6 +3237,94 @@ pango_layout_get_baseline (PangoLayout *layout)
   return baseline;
 }
 
+typedef struct
+{
+  int offset;
+  int length;
+  PangoGlyphString *glyphs;
+} ShapeCacheEntry;
+
+static gboolean
+shape_cache_enabled (void)
+{
+  static int enabled = -1;
+
+  if (G_UNLIKELY (enabled < 0))
+    enabled = g_strcmp0 (g_getenv ("PANGO_SHAPE_CACHE"), "0") != 0;
+
+  return enabled;
+}
+
+static void
+pango_layout_clear_shape_cache (PangoLayout *layout)
+{
+  g_clear_pointer (&layout->item_cache, g_ptr_array_unref);
+
+  if (layout->glyph_cache)
+    {
+      for (guint i = 0; i < layout->glyph_cache->len; i++)
+        {
+          ShapeCacheEntry *e = &g_array_index (layout->glyph_cache, ShapeCacheEntry, i);
+          g_clear_pointer (&e->glyphs, pango_glyph_string_free);
+        }
+      g_clear_pointer (&layout->glyph_cache, g_array_unref);
+    }
+}
+
+static void
+free_item_list (gpointer data)
+{
+  g_list_free_full (data, (GDestroyNotify) pango_item_free);
+}
+
+static GList *
+copy_item_list (GList *items)
+{
+  return g_list_copy_deep (items, (GCopyFunc) pango_item_copy, NULL);
+}
+
+/* Remember the items of paragraph @para (only whole items get their glyphs cached) */
+static void
+shape_cache_store_items (PangoLayout *layout,
+                         guint        para,
+                         GList       *items)
+{
+  if (!layout->item_cache)
+    layout->item_cache = g_ptr_array_new_with_free_func (free_item_list);
+  if (!layout->glyph_cache)
+    layout->glyph_cache = g_array_new (FALSE, FALSE, sizeof (ShapeCacheEntry));
+
+  if (para != layout->item_cache->len)
+    return;
+
+  g_ptr_array_add (layout->item_cache, copy_item_list (items));
+
+  for (GList *l = items; l; l = l->next)
+    {
+      PangoItem *item = l->data;
+      ShapeCacheEntry e = { item->offset, item->length, NULL };
+      g_array_append_val (layout->glyph_cache, e);
+    }
+}
+
+static ShapeCacheEntry *
+shape_cache_lookup (PangoLayout *layout,
+                    PangoItem   *item)
+{
+  if (!layout->glyph_cache ||
+      (item->analysis.flags & PANGO_ANALYSIS_FLAG_NEED_HYPHEN))
+    return NULL;
+
+  for (guint i = 0; i < layout->glyph_cache->len; i++)
+    {
+      ShapeCacheEntry *e = &g_array_index (layout->glyph_cache, ShapeCacheEntry, i);
+      if (e->offset == item->offset && e->length == item->length)
+        return e;
+    }
+
+  return NULL;
+}
+
 static void
 pango_layout_clear_lines (PangoLayout *layout)
 {
@@ -3721,7 +3822,18 @@ shape_run (PangoLayoutLine *line,
            PangoItem       *item)
 {
   PangoLayout *layout = line->layout;
-  PangoGlyphString *glyphs = pango_glyph_string_new ();
+  PangoGlyphString *glyphs;
+  ShapeCacheEntry *cached = NULL;
+
+  /* Tabs depend on their position in the line */
+  if (layout->text[item->offset] != '\t' && state->last_tab.glyphs == NULL)
+    {
+      cached = shape_cache_lookup (layout, item);
+      if (cached && cached->glyphs)
+        return pango_glyph_string_copy (cached->glyphs);
+    }
+
+  glyphs = pango_glyph_string_new ();
 
   if (layout->text[item->offset] == '\t')
     shape_tab (line, &state->last_tab, &state->properties, line_width (state, line), item, glyphs);
@@ -3791,6 +3903,9 @@ shape_run (PangoLayoutLine *line,
         }
     }
 
+  if (cached)
+    cached->glyphs = pango_glyph_string_copy (glyphs);
+
   return glyphs;
 }
 
@@ -3814,6 +3929,17 @@ steal_glyph_cache (ParaBreakState *state)
 }
 
 static gboolean
+ellipsize_reuse_enabled (void)
+{
+  static int enabled = -1;
+
+  if (G_UNLIKELY (enabled < 0))
+    enabled = g_strcmp0 (g_getenv ("PANGO_ELLIPSIZE_REUSE"), "0") != 0;
+
+  return enabled;
+}
+
+static gboolean
 can_reuse_glyphs (PangoLayout    *layout,
                   ParaBreakState *state,
                   PangoItem      *item)
@@ -3823,7 +3949,7 @@ can_reuse_glyphs (PangoLayout    *layout,
       item->analysis.gravity != PANGO_GRAVITY_SOUTH ||
       (item->analysis.flags & PANGO_ANALYSIS_FLAG_NEED_HYPHEN) ||
       layout->text[item->offset] == '\t' ||
-      layout->ellipsize != PANGO_ELLIPSIZE_NONE ||
+      (layout->ellipsize != PANGO_ELLIPSIZE_NONE && !ellipsize_reuse_enabled ()) ||
       (state->last_tab.glyphs && state->last_tab.align != PANGO_TAB_LEFT))
     return FALSE;
 
@@ -5271,6 +5397,7 @@ pango_layout_check_lines (PangoLayout *layout)
   PangoDirection base_dir = PANGO_DIRECTION_NEUTRAL;
   ParaBreakState state;
   gboolean need_log_attrs;
+  guint para = 0;
 
   check_context_changed (layout);
 
@@ -5386,30 +5513,43 @@ pango_layout_check_lines (PangoLayout *layout)
       g_assert (delim_len >= 0);
 
       state.attrs = itemize_attrs;
-      state.items = pango_itemize_with_font (layout->context,
-                                             base_dir,
-                                             layout->text,
-                                             start - layout->text,
-                                             end - start,
-                                             itemize_attrs,
-                                             itemize_attrs ? &iter : NULL,
-                                             NULL);
+      if (shape_cache_enabled () && !need_log_attrs &&
+          layout->item_cache && para < layout->item_cache->len)
+        {
+          /* Only the width (or another line breaking setting) changed */
+          state.items = copy_item_list (g_ptr_array_index (layout->item_cache, para));
+        }
+      else
+        {
+          state.items = pango_itemize_with_font (layout->context,
+                                                 base_dir,
+                                                 layout->text,
+                                                 start - layout->text,
+                                                 end - start,
+                                                 itemize_attrs,
+                                                 itemize_attrs ? &iter : NULL,
+                                                 NULL);
 
-      apply_attributes_to_items (state.items, shape_attrs);
+          apply_attributes_to_items (state.items, shape_attrs);
 
-      if (need_log_attrs)
-        get_items_log_attrs (layout->text,
-                             start - layout->text,
-                             delimiter_index + delim_len,
-                             state.items,
-                             shape_attrs,
-                             layout->log_attrs + start_offset,
-                             layout->n_chars + 1 - start_offset);
+          if (need_log_attrs)
+            get_items_log_attrs (layout->text,
+                                 start - layout->text,
+                                 delimiter_index + delim_len,
+                                 state.items,
+                                 shape_attrs,
+                                 layout->log_attrs + start_offset,
+                                 layout->n_chars + 1 - start_offset);
 
-      state.items = pango_itemize_post_process_items (layout->context,
-                                                      layout->text,
-                                                      layout->log_attrs,
-                                                      state.items);
+          state.items = pango_itemize_post_process_items (layout->context,
+                                                          layout->text,
+                                                          layout->log_attrs,
+                                                          state.items);
+
+          if (shape_cache_enabled ())
+            shape_cache_store_items (layout, para, state.items);
+        }
+      para++;
 
       state.base_dir = base_dir;
       state.line_of_par = 1;

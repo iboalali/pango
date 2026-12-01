@@ -81,6 +81,12 @@ struct _PangoLayout
   /* Not copied during _copy() */
 
   PangoLogAttr *log_attrs;	/* Logical attributes for layout's text */
+
+  /* Kept across changes that only affect line breaking (width, height,
+   * ellipsize, ...), so a new width doesn't re-itemize and re-shape. */
+  GPtrArray *item_cache;        /* per paragraph: GList of PangoItem, after post-processing */
+  GArray *glyph_cache;          /* ShapeCacheEntry, one per cached item */
+
   GSList *lines;
   guint line_count;		/* Number of lines in @lines. 0 if lines is %NULL */
 };
