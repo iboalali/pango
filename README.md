@@ -121,6 +121,7 @@ running linuxdeploy; the plugin then bundles it in place of the stock one.
   onto it.
 - Offering the change upstream is planned but not started yet. Until then this stays a
   fork.
+- What's left, for the change and for the demo: [TODO.md](TODO.md).
 - License: unchanged, LGPL-2.1-or-later like upstream (see `COPYING`). If you ship this
   build inside an app, the source of this branch is what you point to.
 

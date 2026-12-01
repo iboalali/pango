@@ -146,6 +146,6 @@ A research prototype, not a library: `AnimatedLayout` doesn't yet have everythin
 GTK container has (GObject properties for `.ui` files, accessibility roles and keyboard
 reordering, scrolling the focused child into view, full size measurement), and there is
 no removal animation yet. This folder is a copy of the prototype as it was when the
-numbers were measured.
+numbers were measured. What's left is in the repository's [TODO.md](../TODO.md).
 
 License: LGPL-2.1-or-later, like the rest of this repository.
