@@ -74,8 +74,9 @@ With software rendering on half a CPU core it saves about 3 ms of CPU per frame 
 17.8 ms); there the rest is rendering, not text.
 
 The programs behind these numbers, including the tile demo, are in
-[`shape-cache-demo/`](shape-cache-demo/); its README explains each of them and how to run
-them against this build.
+[gtk-smth](https://github.com/iboalali/gtk-smth), the animation and performance project this fork was made for
+([`prototype/`](https://github.com/iboalali/gtk-smth/tree/main/prototype); its README explains each of them and how to run
+them against this build).
 
 ## How it was checked
 
@@ -90,7 +91,7 @@ them against this build.
   cover Latin with ligatures, long words, Arabic, Hebrew mixed with Latin, Devanagari,
   CJK, emoji sequences, tabs, several paragraphs, markup with letter spacing and fonts,
   and soft hyphens. 6840 of 6840 layouts match
-  ([`shape-cache-demo/examples/pango_cache_check.rs`](shape-cache-demo/examples/pango_cache_check.rs)).
+  ([`pango_cache_check.rs`](https://github.com/iboalali/gtk-smth/blob/main/prototype/examples/pango_cache_check.rs) in gtk-smth).
 - Negative controls: builds where a setter wrongly keeps the cache fail the check
   (context changes: 522 differences, font: 156, auto-dir: 6, single-paragraph mode: 3).
 
@@ -124,7 +125,8 @@ running linuxdeploy; the plugin then bundles it in place of the stock one.
   author to explain every line and answer review personally. Once the open items are
   done, upstream gets a short note pointing here, and is welcome to take the idea or
   the code.
-- What's left, for the change and for the demo: [TODO.md](TODO.md).
+- What's left, for this change and the animation work around it: gtk-smth's
+  [TODO.md](https://github.com/iboalali/gtk-smth/blob/main/TODO.md).
 - License: unchanged, LGPL-2.1-or-later like upstream (see `COPYING`). If you ship this
   build inside an app, the source of this branch is what you point to.
 
