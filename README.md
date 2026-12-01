@@ -119,8 +119,11 @@ running linuxdeploy; the plugin then bundles it in place of the stock one.
 - `main` here is an unreleased upstream snapshot. Use the `shape-cache` branch or a tag,
   not a moving upstream commit. When upstream releases 1.60 the change will be rebased
   onto it.
-- Offering the change upstream is planned but not started yet. Until then this stays a
-  fork.
+- This stays a fork: no merge request is planned. The change was written with AI
+  assistance, and GNOME's rules for that (GTK's; Pango has none of its own) ask the
+  author to explain every line and answer review personally. Once the open items are
+  done, upstream gets a short note pointing here, and is welcome to take the idea or
+  the code.
 - What's left, for the change and for the demo: [TODO.md](TODO.md).
 - License: unchanged, LGPL-2.1-or-later like upstream (see `COPYING`). If you ship this
   build inside an app, the source of this branch is what you point to.

@@ -69,12 +69,13 @@ Background and numbers: [README.md](README.md).
 - [ ] Benchmark this fork on an idle machine (fps on the low-end setup; the 2026-12-01 runs
       had other builds and an emulator competing, so only CPU time per frame is usable
       from them). Publish the results in the README's "Numbers" section
-- [ ] Upstream the change: remove the measuring switches (`PANGO_SHAPE_CACHE`,
-      `PANGO_ELLIPSIZE_REUSE`), open an issue on
-      [GNOME/pango](https://gitlab.gnome.org/GNOME/pango) with the numbers, offer it as a
-      merge request. Pango has no AI contribution policy of its own; follow GTK's
-      (disclose AI use in the issue and merge request, no AI trailers in the upstream
-      commit, explain every change yourself in review)
+- [ ] Let upstream know: once the open items above are done, post a short note on
+      [GNOME/pango](https://gitlab.gnome.org/GNOME/pango) (an issue or a comment) that
+      this fork exists, what it changes and the numbers, and that it was written with AI
+      assistance. No merge request: GTK's rules, the closest Pango has, expect the author
+      to explain every line and answer review personally, which isn't the case here.
+      Upstream can take the idea or the code from the fork if they want it. Write the note
+      by hand; GTK's rules also reject comments that read as AI-written
 
 ## Then
 
