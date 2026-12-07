@@ -1,134 +1,95 @@
 # Pango with a shaping cache (fork)
 
-This is a fork of [GNOME Pango](https://gitlab.gnome.org/GNOME/pango) with one change:
-a `PangoLayout` keeps its shaped text when only its width changes. The default branch,
-`shape-cache`, is upstream `main` at
-[9902da6](https://gitlab.gnome.org/GNOME/pango/-/commit/9902da6570a85ad8f2dae49798aebb9107d04985) plus that change
-(one commit) and this section. `main` follows upstream unchanged.
+A fork of [GNOME Pango](https://gitlab.gnome.org/GNOME/pango) with one change: a
+`PangoLayout` keeps its shaped text when only its width changes. The default branch,
+`shape-cache` (tag `shape-cache-1`), is upstream `main` at
+[9902da6](https://gitlab.gnome.org/GNOME/pango/-/commit/9902da6570a85ad8f2dae49798aebb9107d04985)
+plus that change and this section. `main` follows upstream unchanged. Upstream's own
+README follows below.
 
-Upstream Pango's own README follows below.
+## Why
 
-## Why the fork
+It was made for [gtk-smth](https://github.com/iboalali/gtk-smth), animated layouts for
+GTK4 apps, where text re-wraps on every frame while a card changes width. Stock Pango
+itemizes and shapes the whole paragraph again at every new width, although only line
+breaking depends on it. Upstream `main` (unreleased 1.59) already shapes each item once
+per layout pass (Christian Hergert's work, [MR !933](https://gitlab.gnome.org/GNOME/pango/-/merge_requests/933) and
+follow-ups), but still starts over at each new width, and doesn't reuse glyphs for
+ellipsized text.
 
-I'm building animated layout changes for GTK4 / libadwaita apps: tiles that move and
-resize with springs, where text re-wraps on every frame while a tile changes width, the
-way it does on macOS and in Jetpack Compose. Every resizing `GtkLabel` gets a new width
-every frame.
+## What it changes
 
-Pango throws away its work on every width change. `pango_layout_set_width()` clears the
-layout, and the next query itemizes the paragraph and shapes it with HarfBuzz from
-scratch, although only line breaking depends on the width. During an animation that is
-most of the frame time for text. Android keeps shaped words in a cache, so a new width
-only re-runs line breaking; Pango keeps nothing between widths.
+In `pango/pango-layout.c` and `pango/pango-layout-private.h`:
 
-Upstream `main` (unreleased 1.59 at the time of writing) already shapes each item only
-once *within* one layout pass and cuts the lines out of that result (Christian Hergert's
-work, [MR !933](https://gitlab.gnome.org/GNOME/pango/-/merge_requests/933) and the
-follow-up "large layouts" changes, merged in October and November 2026). That halves
-plain wrapping, but it doesn't help:
+1. **The shaped paragraph is kept across width changes.** Setters that only affect line
+   breaking (`width`, `height`, `wrap`, `indent`, `justify`, `justify_last_line`,
+   `alignment`, `ellipsize`) keep the cached items and glyphs; every other change (text,
+   attributes, font, tabs, single-paragraph mode, auto-dir, context, font map) drops them,
+   as before. Tabs, line fragments and items that need a hyphen are never cached.
+2. **Glyph reuse when ellipsizing**, so an ellipsized layout's last line is cut from the
+   shaped item instead of being shaped again.
 
-- **across width changes**: every new width still itemizes and shapes the whole paragraph
-  again (about 45 µs for a 150-character paragraph), and
-- **ellipsized text**: glyph reuse is switched off for ellipsized layouts, so the long last
-  line is shaped again. Most labels that wrap in a fixed space are ellipsized.
-
-## What this fork changes
-
-All in `pango/pango-layout.c` and `pango/pango-layout-private.h`:
-
-1. **Keep the shaped paragraph across width changes.** The layout keeps each paragraph's
-   items (after post-processing) and the glyphs of each whole item. Setters that only
-   affect line breaking (`width`, `height`, `wrap`, `indent`, `justify`,
-   `justify_last_line`, `alignment`, `ellipsize`) clear the lines but keep this cache.
-   Every other change (text, attributes, font, tabs, single-paragraph mode, auto-dir,
-   context, font map) drops it, as before. Tabs, line fragments and items that need a
-   hyphen are never cached, since their glyphs depend on their place in the line.
-2. **Allow glyph reuse when ellipsizing**, so the last line of an ellipsized layout is cut
-   from the already shaped item instead of being shaped again.
-
-No public API or ABI change: only the private `PangoLayout` struct grows. A GTK built
-against stock Pango runs against this build unchanged.
-
-Two environment variables switch the parts off, for measuring and as an escape hatch:
-`PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0`.
+No public API or ABI change; a GTK built against stock Pango runs against this build
+unchanged. `PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0` switch the two parts off.
 
 ## Numbers
 
-Measured on Ubuntu 26.04 (GTK 4.22, HarfBuzz 12.3), release builds, a 150-character
-paragraph, µs per re-layout at a new width:
+Ubuntu 26.04 (GTK 4.22, HarfBuzz 12.3), release builds. µs per re-layout of a
+150-character paragraph at a new width:
 
 | | Pango 1.57 (Ubuntu) | upstream `main` | this fork |
 |---|---|---|---|
 | Wrapped | 114–126 | 56–58 | **17–21** |
 | Ellipsized after 2 lines | 96–99 | 86–88 | **22** |
 
-In a tile demo (34 tiles, stock `GtkLabel`, layouts animating with springs, GPU
-renderer), per frame:
+gtk-smth's tile demo (34 tiles of stock `GtkLabel`s animating with springs, GPU
+renderer), ms per frame:
 
-| ms per frame | Pango 1.57 | upstream `main` | this fork |
+| | Pango 1.57 | upstream `main` | this fork |
 |---|---|---|---|
 | Whole frame | 6.5–7.6 | 5.3–7.3 | **4.3–4.9** |
 | Snapshotting the tiles (mostly text) | 4.2–4.9 | 3.4–4.7 | **2.3–2.6** |
 
-With software rendering on half a CPU core it saves about 3 ms of CPU per frame (20.5 →
-17.8 ms); there the rest is rendering, not text.
-
-The programs behind these numbers, including the tile demo, are in
-[gtk-smth](https://github.com/iboalali/gtk-smth), the animation and performance project this fork was made for
-([`prototype/`](https://github.com/iboalali/gtk-smth/tree/main/prototype); its README explains each of them and how to run
-them against this build).
+With software rendering on half a CPU core it saves about 3 ms per frame (20.5 → 17.8
+ms). The benchmarks are in gtk-smth's
+[demos](https://github.com/iboalali/gtk-smth/tree/main/demos#the-pango-programs).
 
 ## How it was checked
 
-- Pango's test suite: same result as unmodified `main` (one font test, `test-font`, fails
-  on both on this machine; it is unrelated to layout).
-- A differential check re-uses one layout across 95 width steps per text and compares
-  every line, run, font, position and glyph with a freshly made layout at each step. It
-  mixes in wrap, ellipsize (start, middle, end), height, indent and justify changes; text,
-  markup, font, tabs, auto-dir and single-paragraph changes (each setter on its own);
-  vertical text; context changes (font, language, matrix, direction, glyph rounding)
-  without telling the layout; `pango_layout_copy`; and `pango_font_map_changed`. Texts
-  cover Latin with ligatures, long words, Arabic, Hebrew mixed with Latin, Devanagari,
-  CJK, emoji sequences, tabs, several paragraphs, markup with letter spacing and fonts,
-  and soft hyphens. 6840 of 6840 layouts match
-  ([`pango_cache_check.rs`](https://github.com/iboalali/gtk-smth/blob/main/prototype/examples/pango_cache_check.rs) in gtk-smth).
-- Negative controls: builds where a setter wrongly keeps the cache fail the check
-  (context changes: 522 differences, font: 156, auto-dir: 6, single-paragraph mode: 3).
+- Pango's test suite: the same result as unmodified `main` (`test-font` fails on both on
+  this machine, unrelated to layout).
+- A differential check
+  ([`pango_cache_check.rs`](https://github.com/iboalali/gtk-smth/blob/main/demos/examples/pango_cache_check.rs))
+  re-uses one layout across 95 widths per text, mixed with every setter, vertical text,
+  context and font map changes and `pango_layout_copy`, and compares every line, run and
+  glyph with a fresh layout. Over 12 texts (Latin, Arabic, Hebrew, Devanagari, CJK, emoji,
+  tabs, markup, soft hyphens): 6840 of 6840 layouts match.
+- Negative controls: builds where a setter wrongly keeps the cache fail the check.
 
 ## Using it
-
-Build it like upstream Pango:
 
 ```bash
 meson setup build --buildtype=release
 ninja -C build
+LD_LIBRARY_PATH=$PWD/build/pango your-gtk-app   # try it without installing
 ```
 
-To try it with an existing GTK app without installing anything:
-
-```bash
-LD_LIBRARY_PATH=$PWD/build/pango your-gtk-app
-```
-
-`pango_version_string()` reports 1.59.0, which shows whether the app picked it up. It
-needs GLib 2.88 and HarfBuzz 11 or newer (Ubuntu 26.04 has both). For an AppImage built
-with linuxdeploy's GTK plugin, install this build over the build system's Pango before
-running linuxdeploy; the plugin then bundles it in place of the stock one.
+`pango_version_string()` reports 1.59.0 when the app picked it up. It needs GLib 2.88 and
+HarfBuzz 11 or newer. To ship it, build it into the app: as a Flatpak module, or for an
+AppImage made with linuxdeploy's GTK plugin, installed over the build system's Pango
+before running linuxdeploy.
 
 ## Status
 
-- `main` here is an unreleased upstream snapshot. Use the `shape-cache` branch or a tag,
-  not a moving upstream commit. When upstream releases 1.60 the change will be rebased
-  onto it.
-- This stays a fork: no merge request is planned. The change was written with AI
-  assistance, and GNOME's rules for that (GTK's; Pango has none of its own) ask the
-  author to explain every line and answer review personally. Once the open items are
-  done, upstream gets a short note pointing here, and is welcome to take the idea or
-  the code.
-- What's left, for this change and the animation work around it: gtk-smth's
-  [TODO.md](https://github.com/iboalali/gtk-smth/blob/main/TODO.md).
-- License: unchanged, LGPL-2.1-or-later like upstream (see `COPYING`). If you ship this
-  build inside an app, the source of this branch is what you point to.
+- `main` is an unreleased upstream snapshot: use the `shape-cache` branch or its tag. The
+  change will be rebased onto upstream 1.60 when it is released.
+- No merge request is planned. The change was written with AI assistance, and GNOME's
+  rules for that ask the author to explain every line and answer review personally.
+  Upstream will get a short note pointing here and is welcome to take the idea or the
+  code.
+- What's left: gtk-smth's [TODO.md](https://github.com/iboalali/gtk-smth/blob/main/TODO.md).
+- License: LGPL-2.1-or-later like upstream (see `COPYING`). If you ship this build in an
+  app, point to this branch for the source.
 
 ---
 
