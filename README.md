@@ -34,25 +34,25 @@ unchanged. `PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0` switch the two pa
 
 ## Numbers
 
-Ubuntu 26.04 (GTK 4.22, HarfBuzz 12.3), release builds. µs per re-layout of a
-150-character paragraph at a new width:
+Measured on 2026-12-09 on a laptop (AMD Ryzen AI 7 PRO 350 with Radeon 860M, 16 threads, performance profile; Ubuntu 26.04, GTK 4.22, HarfBuzz 12.3). Release builds of this fork, upstream `main` at 9902da6 and Ubuntu's Pango 1.57, side by side without installing; five interleaved rounds, min-max (median). µs per re-layout of a 150-character paragraph at a new width:
 
 | | Pango 1.57 (Ubuntu) | upstream `main` | this fork |
 |---|---|---|---|
-| Wrapped | 114–126 | 56–58 | **17–21** |
-| Ellipsized after 2 lines | 96–99 | 86–88 | **22** |
+| Wrapped | 34.6-35.5 (35.2) | 17.7-18.7 (18.0) | **5.8-6.3 (5.9)** |
+| Ellipsized after 2 lines | 28.9-30.8 (29.3) | 26.8-29.4 (27.5) | **6.6-7.1 (6.8)** |
+| `GtkLabel` measure + allocate | 7.9-8.1 (8.0) | 4.4-5.0 (4.6) | **3.2-3.5 (3.4)** |
 
-gtk-smth's tile demo (34 tiles of stock `GtkLabel`s animating with springs, GPU
-renderer), ms per frame:
+gtk-smth's tile demo (34 tiles of stock `GtkLabel`s animating with springs, 10 s each), CPU time per frame and frames a second on screen:
 
 | | Pango 1.57 | upstream `main` | this fork |
 |---|---|---|---|
-| Whole frame | 6.5–7.6 | 5.3–7.3 | **4.3–4.9** |
-| Snapshotting the tiles (mostly text) | 4.2–4.9 | 3.4–4.7 | **2.3–2.6** |
+| GPU renderer, ms per frame | 2.17-2.20 (2.19) | 2.07-2.14 (2.12) | **1.77-1.88 (1.82)** |
+| of which snapshotting the tiles (mostly text) | 1.12-1.16 (1.14) | 1.06-1.09 (1.08) | **0.74-0.78 (0.76)** |
+| Software rendering, half a core, ms per frame | 5.93-6.18 (6.07) | 5.89-6.31 (6.02) | **5.60-5.93 (5.75)** |
+| Software rendering, a quarter core, ms per frame | 6.17-6.61 (6.32) | 6.26-6.44 (6.40) | **5.72-6.03 (5.79)** |
+| Software rendering, a quarter core, fps | 35.9-38.2 (37.6) | 36.7-37.8 (37.2) | **39.1-41.0 (40.5)** |
 
-With software rendering on half a CPU core it saves about 3 ms per frame (20.5 → 17.8
-ms). The benchmarks are in gtk-smth's
-[demos](https://github.com/iboalali/gtk-smth/tree/main/demos#the-pango-programs).
+On the GPU and on half a core every build holds 59-60 fps; on a quarter core the fork draws about 3 frames a second more. The benchmarks are in gtk-smth's [demos](https://github.com/iboalali/gtk-smth/tree/main/demos#the-pango-programs), the method in its [shaping-cache.md](https://github.com/iboalali/gtk-smth/blob/main/shaping-cache.md).
 
 ## How it was checked
 
