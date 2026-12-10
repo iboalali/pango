@@ -2,13 +2,10 @@
 
 A fork of [GNOME Pango](https://gitlab.gnome.org/GNOME/pango) with one change: a
 `PangoLayout` keeps its shaped text when only its width changes. The default branch,
-`shape-cache` (tag `shape-cache-1`), is upstream `main` at
+`shape-cache` (tag `shape-cache-2`; `shape-cache-1` is the first version), is upstream `main` at
 [9902da6](https://gitlab.gnome.org/GNOME/pango/-/commit/9902da6570a85ad8f2dae49798aebb9107d04985)
 plus that change and this section. `main` follows upstream unchanged. Upstream's own
 README follows below.
-
-This is the `break-cache` branch: `shape-cache` plus a second change that keeps more of
-the line breaking work across widths (see "What it changes", point 3).
 
 ## Why
 
@@ -31,7 +28,7 @@ In `pango/pango-layout.c` and `pango/pango-layout-private.h`:
    as before. Tabs, line fragments and items that need a hyphen are never cached.
 2. **Glyph reuse when ellipsizing**, so an ellipsized layout's last line is cut from the
    shaped item instead of being shaped again.
-3. **More kept across widths** (branch `break-cache`, also in `pango/ellipsize.c`): each
+3. **More kept across widths** (since `shape-cache-2`, also in `pango/ellipsize.c`): each
    item's logical widths and glyph boundaries, and the shaped ellipsis "…" for each
    attribute range; byte offsets are followed while walking break opportunities instead
    of counted from the item start each time; and `pango_layout_copy` gives the copy the
@@ -39,15 +36,15 @@ In `pango/pango-layout.c` and `pango/pango-layout-private.h`:
    its layout, which before this started from scratch.
 
 No public API or ABI change; a GTK built against stock Pango runs against this build
-unchanged. `PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0` switch the two parts off.
+unchanged. `PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0` switch the two parts off (`PANGO_SHAPE_CACHE=0` also switches off point 3).
 
 ## Numbers
 
-### Core i7-7700HQ laptop (2017), `break-cache`
+### Core i7-7700HQ laptop (2017), `shape-cache-2`
 
 Measured on 2026-12-10 on a 2017 laptop (Intel Core i7-7700HQ, 4 cores / 8 threads,
 `powersave` governor; Ubuntu 26.04, GTK 4.22.4, HarfBuzz 12.3). Release builds of
-upstream `main` at 9902da6, `shape-cache-1` and `break-cache`, side by side without
+upstream `main` at 9902da6, `shape-cache-1` and `break-cache` (now `shape-cache-2`), side by side without
 installing; five interleaved rounds, min-max (median). µs per re-layout of a
 150-character paragraph at a new width:
 
@@ -110,10 +107,10 @@ On the GPU and on half a core every build holds 59-60 fps; on a quarter core the
   re-uses one layout across 95 widths per text, mixed with every setter, vertical text,
   context and font map changes and `pango_layout_copy`, and compares every line, run and
   glyph with a fresh layout. Over 12 texts (Latin, Arabic, Hebrew, Devanagari, CJK, emoji,
-  tabs, markup, soft hyphens): 6840 of 6840 layouts match. `break-cache` adds a scenario
+  tabs, markup, soft hyphens): 6840 of 6840 layouts match. `shape-cache-2` adds a scenario
   with copies under layout and context changes: 9120 of 9120.
 - Negative controls: builds where a setter wrongly keeps the cache fail the check, and
-  so do builds where `break-cache`'s ellipsis cache ignores the attributes or a copy
+  so do builds where `shape-cache-2`'s ellipsis cache ignores the attributes or a copy
   takes a stale cache.
 
 ## Using it
