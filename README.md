@@ -7,6 +7,9 @@ A fork of [GNOME Pango](https://gitlab.gnome.org/GNOME/pango) with one change: a
 plus that change and this section. `main` follows upstream unchanged. Upstream's own
 README follows below.
 
+This is the `break-cache` branch: `shape-cache` plus a second change that keeps more of
+the line breaking work across widths (see "What it changes", point 3).
+
 ## Why
 
 It was made for [gtk-smth](https://github.com/iboalali/gtk-smth), animated layouts for
@@ -28,11 +31,55 @@ In `pango/pango-layout.c` and `pango/pango-layout-private.h`:
    as before. Tabs, line fragments and items that need a hyphen are never cached.
 2. **Glyph reuse when ellipsizing**, so an ellipsized layout's last line is cut from the
    shaped item instead of being shaped again.
+3. **More kept across widths** (branch `break-cache`, also in `pango/ellipsize.c`): each
+   item's logical widths and glyph boundaries, and the shaped ellipsis "…" for each
+   attribute range; byte offsets are followed while walking break opportunities instead
+   of counted from the item start each time; and `pango_layout_copy` gives the copy the
+   cache when the context hasn't changed. GtkLabel measures each new width on a copy of
+   its layout, which before this started from scratch.
 
 No public API or ABI change; a GTK built against stock Pango runs against this build
 unchanged. `PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0` switch the two parts off.
 
 ## Numbers
+
+### Core i7-7700HQ laptop (2017), `break-cache`
+
+Measured on 2026-12-10 on a 2017 laptop (Intel Core i7-7700HQ, 4 cores / 8 threads,
+`powersave` governor; Ubuntu 26.04, GTK 4.22.4, HarfBuzz 12.3). Release builds of
+upstream `main` at 9902da6, `shape-cache-1` and `break-cache`, side by side without
+installing; five interleaved rounds, min-max (median). µs per re-layout of a
+150-character paragraph at a new width:
+
+| | upstream `main` | `shape-cache-1` | `break-cache` |
+|---|---|---|---|
+| Wrapped | 56.0-61.2 (57.1) | 16.7-17.7 (16.8) | **10.8-11.7 (11.2)** |
+| Ellipsized after 2 lines | 87-104 (94) | 20.8-22.4 (21.8) | **10.5-12.1 (11.1)** |
+| `GtkLabel`, wrapped, a width it measured before | 55.0-63.9 (60.4) | 15.7-16.7 (16.0) | **10.2-10.9 (10.6)** |
+| `GtkLabel`, wrapped, a new width | 137-159 (149) | 100-108 (104) | **23.1-26.9 (24.6)** |
+| `GtkLabel`, ellipsized, a width it measured before | 88-102 (97) | 22.6-24.9 (23.9) | **11.7-12.6 (11.9)** |
+| `GtkLabel`, ellipsized, a new width | 207-237 (229) | 115-122 (117) | **34.3-36.0 (34.7)** |
+
+The `GtkLabel` lines are measure + allocate + the label's layout at that width. GTK
+answers `measure` from its size request cache for widths it has seen; a new width is
+measured on a copy of the label's layout.
+
+gtk-smth's tile demo (34 tiles of stock `GtkLabel`s animating with springs, 10 s each),
+CPU time per frame of the GTK thread:
+
+| | upstream `main` | `shape-cache-1` | `break-cache` |
+|---|---|---|---|
+| GPU renderer (Vulkan), ms per frame | 6.36-6.78 (6.64) | 5.38-5.81 (5.58) | **5.21-5.61 (5.34)** |
+| of which layout (where `GtkLabel` measures) | 0.84-0.90 (0.88) | 0.88-0.94 (0.89) | **0.73-0.80 (0.76)** |
+| of which snapshot (mostly text) | 4.12-4.37 (4.29) | 2.91-3.15 (2.99) | 2.79-3.06 (2.95) |
+| Software rendering, half a core, ms per frame | 20.7-22.0 (21.2) | 18.4-19.4 (18.8) | 17.4-20.6 (18.1) |
+| Software rendering, half a core, fps | 22.2-23.6 (23.2) | 25.3-26.5 (26.0) | 23.8-28.1 (26.8) |
+
+On the GPU every build holds 58-59 fps. On half a core the frame doesn't fit the quota
+on this machine; there the spread between rounds is as large as the gain of
+`break-cache` over `shape-cache-1`.
+
+### Ryzen AI 7 PRO 350 laptop, `shape-cache-1`
 
 Measured on 2026-12-09 on a laptop (AMD Ryzen AI 7 PRO 350 with Radeon 860M, 16 threads, performance profile; Ubuntu 26.04, GTK 4.22, HarfBuzz 12.3). Release builds of this fork, upstream `main` at 9902da6 and Ubuntu's Pango 1.57, side by side without installing; five interleaved rounds, min-max (median). µs per re-layout of a 150-character paragraph at a new width:
 
@@ -63,8 +110,11 @@ On the GPU and on half a core every build holds 59-60 fps; on a quarter core the
   re-uses one layout across 95 widths per text, mixed with every setter, vertical text,
   context and font map changes and `pango_layout_copy`, and compares every line, run and
   glyph with a fresh layout. Over 12 texts (Latin, Arabic, Hebrew, Devanagari, CJK, emoji,
-  tabs, markup, soft hyphens): 6840 of 6840 layouts match.
-- Negative controls: builds where a setter wrongly keeps the cache fail the check.
+  tabs, markup, soft hyphens): 6840 of 6840 layouts match. `break-cache` adds a scenario
+  with copies under layout and context changes: 9120 of 9120.
+- Negative controls: builds where a setter wrongly keeps the cache fail the check, and
+  so do builds where `break-cache`'s ellipsis cache ignores the attributes or a copy
+  takes a stale cache.
 
 ## Using it
 
