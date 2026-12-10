@@ -309,6 +309,7 @@ shape_ellipsis (EllipsizeState *state)
   const char *ellipsis_text;
   int len;
   int i;
+  int attr_start, attr_end;
 
   _pango_attr_list_init (&attrs);
 
@@ -325,6 +326,15 @@ shape_ellipsis (EllipsizeState *state)
       pango_item_free (state->ellipsis_run->item);
       state->ellipsis_run->item = NULL;
     }
+
+  /* The ellipsis only depends on the attributes in this range (the layout
+   * drops its cache when its attributes, font or context change) */
+  pango_attr_iterator_range (state->gap_start_attr, &attr_start, &attr_end);
+  if (_pango_layout_get_cached_ellipsis (state->layout, attr_start, attr_end,
+                                         state->ellipsis_is_cjk, state->shape_flags,
+                                         &state->ellipsis_run->item,
+                                         state->ellipsis_run->glyphs))
+    goto out;
 
   /* Create an attribute list by copying font attributes,
    * leaving out things that could be problematic like shapes,
@@ -405,6 +415,12 @@ shape_ellipsis (EllipsizeState *state)
 	                  &item->analysis, glyphs,
                           state->shape_flags);
 
+  _pango_layout_cache_ellipsis (state->layout, attr_start, attr_end,
+                                state->ellipsis_is_cjk, state->shape_flags,
+                                item, glyphs);
+
+out:
+  glyphs = state->ellipsis_run->glyphs;
   state->ellipsis_width = 0;
   for (i = 0; i < glyphs->num_glyphs; i++)
     state->ellipsis_width += glyphs->glyphs[i].geometry.width;

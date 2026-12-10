@@ -86,6 +86,9 @@ struct _PangoLayout
    * ellipsize, ...), so a new width doesn't re-itemize and re-shape. */
   GPtrArray *item_cache;        /* per paragraph: GList of PangoItem, after post-processing */
   GArray *glyph_cache;          /* ShapeCacheEntry, one per cached item */
+  GArray *ellipsis_cache;       /* EllipsisCacheEntry, the shaped ellipses */
+  guint log_attrs_complete : 1; /* log_attrs were computed for the whole text,
+                                 * under the current context */
 
   GSList *lines;
   guint line_count;		/* Number of lines in @lines. 0 if lines is %NULL */
@@ -150,6 +153,21 @@ struct _PangoLayoutIter
   /* the real width of layout */
   int layout_width;
 };
+
+gboolean _pango_layout_get_cached_ellipsis (PangoLayout      *layout,
+                                            int               attr_start,
+                                            int               attr_end,
+                                            gboolean          is_cjk,
+                                            PangoShapeFlags   shape_flags,
+                                            PangoItem       **item,
+                                            PangoGlyphString *glyphs);
+void     _pango_layout_cache_ellipsis      (PangoLayout      *layout,
+                                            int               attr_start,
+                                            int               attr_end,
+                                            gboolean          is_cjk,
+                                            PangoShapeFlags   shape_flags,
+                                            PangoItem        *item,
+                                            PangoGlyphString *glyphs);
 
 gboolean _pango_layout_line_ellipsize (PangoLayoutLine *line,
 				       PangoAttrList   *attrs,
