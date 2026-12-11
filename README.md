@@ -2,7 +2,7 @@
 
 A fork of [GNOME Pango](https://gitlab.gnome.org/GNOME/pango) with one change: a
 `PangoLayout` keeps its shaped text when only its width changes. The default branch,
-`shape-cache` (tag `shape-cache-2`, plus the glyph extents of point 4 since then; `shape-cache-1` is the first version), is upstream `main` at
+`shape-cache` (tag `shape-cache-3`; `shape-cache-2` is the version without point 4, `shape-cache-1` the first version), is upstream `main` at
 [9902da6](https://gitlab.gnome.org/GNOME/pango/-/commit/9902da6570a85ad8f2dae49798aebb9107d04985)
 plus that change and this section. `main` follows upstream unchanged. Upstream's own
 README follows below.
@@ -34,7 +34,7 @@ In `pango/pango-layout.c` and `pango/pango-layout-private.h`:
    of counted from the item start each time; and `pango_layout_copy` gives the copy the
    cache when the context hasn't changed. GtkLabel measures each new width on a copy of
    its layout, which before this started from scratch.
-4. **Glyph extents kept** (after `shape-cache-2`): a layout that is laid out again at
+4. **Glyph extents kept** (since `shape-cache-3`): a layout that is laid out again at
    other widths keeps the extents of the glyphs it asked its fonts for (a small table per
    font, at most 1024 glyphs each), so the extents of every run at the end of a re-layout
    no longer ask the font for each glyph. Same arithmetic, same results; dropped with the
