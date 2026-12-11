@@ -3285,6 +3285,269 @@ shape_cache_enabled (void)
   return enabled;
 }
 
+/* The extents of the glyphs of one font, kept with the shaping cache so
+ * that the run extents at the end of a re-layout don't ask the font for
+ * every glyph again. Keyed by font and glyph: a font's glyph extents don't
+ * change, so an entry can't go stale; the tables go with the rest of the
+ * cache only to bound their memory. Only what
+ * pango_glyph_string_extents_range() uses is kept: the ink rectangle and
+ * the logical rectangle's y and height.
+ */
+#define GLYPH_EXTENTS_FREE PANGO_GLYPH_INVALID_INPUT /* has the unknown flag: never a key */
+#define GLYPH_EXTENTS_MIN_SIZE 64
+#define GLYPH_EXTENTS_MAX_SIZE 1024
+#define GLYPH_EXTENTS_MAX_FONTS 8
+
+typedef struct
+{
+  PangoGlyph glyph;
+  PangoRectangle ink;
+  int logical_y;
+  int logical_height;
+} GlyphExtentsEntry;
+
+typedef struct
+{
+  PangoFont *font;
+  guint size;                   /* a power of two */
+  guint used;
+  GlyphExtentsEntry *entries;
+} GlyphExtentsCache;
+
+static void
+glyph_extents_cache_free (gpointer data)
+{
+  GlyphExtentsCache *cache = data;
+
+  g_object_unref (cache->font);
+  g_free (cache->entries);
+  g_free (cache);
+}
+
+static GlyphExtentsCache *
+glyph_extents_cache_copy (const GlyphExtentsCache *src)
+{
+  GlyphExtentsCache *cache = g_new (GlyphExtentsCache, 1);
+
+  cache->font = g_object_ref (src->font);
+  cache->size = src->size;
+  cache->used = src->used;
+  cache->entries = g_memdup2 (src->entries, sizeof (GlyphExtentsEntry) * src->size);
+
+  return cache;
+}
+
+static void
+glyph_extents_cache_alloc (GlyphExtentsCache *cache,
+                           guint              size)
+{
+  cache->size = size;
+  cache->used = 0;
+  cache->entries = g_new (GlyphExtentsEntry, size);
+  for (guint i = 0; i < size; i++)
+    cache->entries[i].glyph = GLYPH_EXTENTS_FREE;
+}
+
+static inline guint
+glyph_extents_slot (const GlyphExtentsCache *cache,
+                    PangoGlyph               glyph)
+{
+  guint mask = cache->size - 1;
+  guint i = glyph & mask;
+
+  while (cache->entries[i].glyph != GLYPH_EXTENTS_FREE &&
+         cache->entries[i].glyph != glyph)
+    i = (i + 1) & mask;
+
+  return i;
+}
+
+static void
+glyph_extents_cache_grow (GlyphExtentsCache *cache)
+{
+  GlyphExtentsEntry *old = cache->entries;
+  guint old_size = cache->size;
+
+  glyph_extents_cache_alloc (cache, old_size * 2);
+  for (guint i = 0; i < old_size; i++)
+    if (old[i].glyph != GLYPH_EXTENTS_FREE)
+      {
+        cache->entries[glyph_extents_slot (cache, old[i].glyph)] = old[i];
+        cache->used++;
+      }
+
+  g_free (old);
+}
+
+/* The extents of @glyph in the cache's font, as pango_font_get_glyph_extents()
+ * gives them; @scratch holds them when they aren't kept. */
+static inline const GlyphExtentsEntry *
+glyph_extents_lookup (GlyphExtentsCache *cache,
+                      PangoGlyph         glyph,
+                      GlyphExtentsEntry *scratch)
+{
+  PangoRectangle logical;
+  guint i = 0;
+
+  if (G_LIKELY (!(glyph & PANGO_GLYPH_UNKNOWN_FLAG)))
+    {
+      i = glyph_extents_slot (cache, glyph);
+      if (G_LIKELY (cache->entries[i].glyph == glyph))
+        return &cache->entries[i];
+    }
+
+  pango_font_get_glyph_extents (cache->font, glyph, &scratch->ink, &logical);
+  scratch->glyph = glyph;
+  scratch->logical_y = logical.y;
+  scratch->logical_height = logical.height;
+
+  if (glyph & PANGO_GLYPH_UNKNOWN_FLAG)
+    return scratch;
+
+  if ((cache->used + 1) * 2 > cache->size)
+    {
+      if (cache->size >= GLYPH_EXTENTS_MAX_SIZE)
+        return scratch;
+      glyph_extents_cache_grow (cache);
+      i = glyph_extents_slot (cache, glyph);
+    }
+
+  cache->entries[i] = *scratch;
+  cache->used++;
+
+  return &cache->entries[i];
+}
+
+static GlyphExtentsCache *
+glyph_extents_cache_for_font (PangoLayout *layout,
+                              PangoFont   *font)
+{
+  GlyphExtentsCache *cache;
+
+  /* Only layouts that are laid out again at other widths (or their copies)
+   * keep tables; a layout laid out once asks the fonts, as before. */
+  if (!layout->extents_cache)
+    {
+      if (!layout->reflowed)
+        return NULL;
+      layout->extents_cache = g_ptr_array_new_with_free_func (glyph_extents_cache_free);
+    }
+
+  for (guint i = 0; i < layout->extents_cache->len; i++)
+    {
+      cache = g_ptr_array_index (layout->extents_cache, i);
+      if (cache->font == font)
+        return cache;
+    }
+
+  if (layout->extents_cache->len >= GLYPH_EXTENTS_MAX_FONTS)
+    return NULL;
+
+  cache = g_new (GlyphExtentsCache, 1);
+  cache->font = g_object_ref (font);
+  glyph_extents_cache_alloc (cache, GLYPH_EXTENTS_MIN_SIZE);
+  g_ptr_array_add (layout->extents_cache, cache);
+
+  return cache;
+}
+
+/* pango_glyph_string_extents_range(), with the glyph extents from @layout's
+ * cache. The same arithmetic in the same order, so the same result. */
+static void
+layout_glyph_string_extents_range (PangoLayout      *layout,
+                                   PangoGlyphString *glyphs,
+                                   int               start,
+                                   int               end,
+                                   PangoFont        *font,
+                                   PangoRectangle   *ink_rect,
+                                   PangoRectangle   *logical_rect)
+{
+  GlyphExtentsCache *cache;
+  int x_pos = 0;
+  int i;
+
+  if (!layout || !font || !shape_cache_enabled () ||
+      !(cache = glyph_extents_cache_for_font (layout, font)))
+    {
+      pango_glyph_string_extents_range (glyphs, start, end, font, ink_rect, logical_rect);
+      return;
+    }
+
+  g_return_if_fail (start <= end);
+
+  if (G_UNLIKELY (!ink_rect && !logical_rect))
+    return;
+
+  if (ink_rect)
+    {
+      ink_rect->x = 0;
+      ink_rect->y = 0;
+      ink_rect->width = 0;
+      ink_rect->height = 0;
+    }
+
+  if (logical_rect)
+    {
+      logical_rect->x = 0;
+      logical_rect->y = 0;
+      logical_rect->width = 0;
+      logical_rect->height = 0;
+    }
+
+  for (i = start; i < end; i++)
+    {
+      GlyphExtentsEntry scratch;
+      const GlyphExtentsEntry *e = glyph_extents_lookup (cache, glyphs->glyphs[i].glyph, &scratch);
+      const PangoRectangle *glyph_ink = &e->ink;
+      PangoGlyphGeometry *geometry = &glyphs->glyphs[i].geometry;
+
+      if (ink_rect && glyph_ink->width != 0 && glyph_ink->height != 0)
+        {
+          if (ink_rect->width == 0 || ink_rect->height == 0)
+            {
+              ink_rect->x = x_pos + glyph_ink->x + geometry->x_offset;
+              ink_rect->width = glyph_ink->width;
+              ink_rect->y = glyph_ink->y + geometry->y_offset;
+              ink_rect->height = glyph_ink->height;
+            }
+          else
+            {
+              int new_x, new_y;
+
+              new_x = MIN (ink_rect->x, x_pos + glyph_ink->x + geometry->x_offset);
+              ink_rect->width = MAX (ink_rect->x + ink_rect->width,
+                                     x_pos + glyph_ink->x + glyph_ink->width + geometry->x_offset) - new_x;
+              ink_rect->x = new_x;
+
+              new_y = MIN (ink_rect->y, glyph_ink->y + geometry->y_offset);
+              ink_rect->height = MAX (ink_rect->y + ink_rect->height,
+                                      glyph_ink->y + glyph_ink->height + geometry->y_offset) - new_y;
+              ink_rect->y = new_y;
+            }
+        }
+
+      if (logical_rect)
+        {
+          logical_rect->width += geometry->width;
+
+          if (i == start)
+            {
+              logical_rect->y = e->logical_y;
+              logical_rect->height = e->logical_height;
+            }
+          else
+            {
+              int new_y = MIN (logical_rect->y, e->logical_y);
+              logical_rect->height = MAX (logical_rect->y + logical_rect->height,
+                                          e->logical_y + e->logical_height) - new_y;
+              logical_rect->y = new_y;
+            }
+        }
+
+      x_pos += geometry->width;
+    }
+}
+
 static void
 free_item_list (gpointer data)
 {
@@ -3324,6 +3587,9 @@ pango_layout_clear_shape_cache (PangoLayout *layout)
         }
       g_clear_pointer (&layout->ellipsis_cache, g_array_unref);
     }
+
+  g_clear_pointer (&layout->extents_cache, g_ptr_array_unref);
+  layout->reflowed = FALSE;
 }
 
 /* Give @dest the shaped text of @src, which has the same text, attributes
@@ -3365,6 +3631,14 @@ pango_layout_copy_shape_cache (PangoLayout *dest,
         }
 
       g_array_append_val (dest->glyph_cache, copy);
+    }
+
+  if (src->extents_cache)
+    {
+      dest->extents_cache = g_ptr_array_new_full (src->extents_cache->len, glyph_extents_cache_free);
+      for (guint i = 0; i < src->extents_cache->len; i++)
+        g_ptr_array_add (dest->extents_cache,
+                         glyph_extents_cache_copy (g_ptr_array_index (src->extents_cache, i)));
     }
 }
 
@@ -5719,6 +5993,7 @@ pango_layout_check_lines (PangoLayout *layout)
         {
           /* Only the width (or another line breaking setting) changed */
           state.items = copy_item_list (g_ptr_array_index (layout->item_cache, para));
+          layout->reflowed = TRUE;
         }
       else
         {
@@ -6439,7 +6714,8 @@ pango_layout_get_empty_extents_and_height_at_index (PangoLayout    *layout,
 }
 
 static void
-pango_layout_run_get_extents_and_height (PangoLayoutRun *run,
+pango_layout_run_get_extents_and_height (PangoLayout    *layout,
+                                         PangoLayoutRun *run,
                                          PangoRectangle *run_ink,
                                          PangoRectangle *run_logical,
                                          PangoRectangle *line_logical,
@@ -6476,8 +6752,8 @@ pango_layout_run_get_extents_and_height (PangoLayoutRun *run,
                               properties.shape_logical_rect,
                               run_ink, run_logical);
   else
-    pango_glyph_string_extents (run->glyphs, run->item->analysis.font,
-                                run_ink, run_logical);
+    layout_glyph_string_extents_range (layout, run->glyphs, 0, run->glyphs->num_glyphs,
+                                       run->item->analysis.font, run_ink, run_logical);
 
   if (run_ink && (has_underline || has_overline || properties.strikethrough))
     {
@@ -6672,7 +6948,7 @@ pango_layout_line_get_extents_and_height (PangoLayoutLine *line,
       PangoRectangle run_logical;
       int run_height;
 
-      pango_layout_run_get_extents_and_height (run,
+      pango_layout_run_get_extents_and_height (line->layout, run,
                                                ink_rect ? &run_ink : NULL,
                                                NULL,
                                                &run_logical,
@@ -8647,12 +8923,13 @@ pango_layout_iter_get_cluster_extents (PangoLayoutIter *iter,
       return;
     }
 
-  pango_glyph_string_extents_range (iter->run->glyphs,
-                                    iter->cluster_start,
-                                    iter->next_cluster_glyph,
-                                    iter->run->item->analysis.font,
-                                    ink_rect,
-                                    logical_rect);
+  layout_glyph_string_extents_range (iter->layout,
+                                     iter->run->glyphs,
+                                     iter->cluster_start,
+                                     iter->next_cluster_glyph,
+                                     iter->run->item->analysis.font,
+                                     ink_rect,
+                                     logical_rect);
 
   if (ink_rect)
     {
@@ -8693,7 +8970,7 @@ pango_layout_iter_get_run_extents (PangoLayoutIter *iter,
 
   if (iter->run)
     {
-      pango_layout_run_get_extents_and_height (iter->run, ink_rect, logical_rect, NULL, NULL);
+      pango_layout_run_get_extents_and_height (iter->layout, iter->run, ink_rect, logical_rect, NULL, NULL);
 
       if (ink_rect)
         {
@@ -8713,7 +8990,7 @@ pango_layout_iter_get_run_extents (PangoLayoutIter *iter,
         {
           /* The empty run at the end of a non-empty line */
           PangoLayoutRun *run = g_slist_last (iter->line->runs)->data;
-          pango_layout_run_get_extents_and_height (run, ink_rect, logical_rect, NULL, NULL);
+          pango_layout_run_get_extents_and_height (iter->layout, run, ink_rect, logical_rect, NULL, NULL);
         }
       else
         {

@@ -87,8 +87,12 @@ struct _PangoLayout
   GPtrArray *item_cache;        /* per paragraph: GList of PangoItem, after post-processing */
   GArray *glyph_cache;          /* ShapeCacheEntry, one per cached item */
   GArray *ellipsis_cache;       /* EllipsisCacheEntry, the shaped ellipses */
+  GPtrArray *extents_cache;     /* GlyphExtentsCache, one per font: glyph extents
+                                 * for the run extents at the end of a re-layout */
   guint log_attrs_complete : 1; /* log_attrs were computed for the whole text,
                                  * under the current context */
+  guint reflowed : 1;           /* lines were made from the cache at least once:
+                                 * the layout gets glyph extents tables from then on */
 
   GSList *lines;
   guint line_count;		/* Number of lines in @lines. 0 if lines is %NULL */
