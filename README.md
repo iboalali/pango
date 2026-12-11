@@ -2,7 +2,7 @@
 
 A fork of [GNOME Pango](https://gitlab.gnome.org/GNOME/pango) with one change: a
 `PangoLayout` keeps its shaped text when only its width changes. The default branch,
-`shape-cache` (tag `shape-cache-2`; `shape-cache-1` is the first version), is upstream `main` at
+`shape-cache` (tag `shape-cache-2`, plus the glyph extents of point 4 since then; `shape-cache-1` is the first version), is upstream `main` at
 [9902da6](https://gitlab.gnome.org/GNOME/pango/-/commit/9902da6570a85ad8f2dae49798aebb9107d04985)
 plus that change and this section. `main` follows upstream unchanged. Upstream's own
 README follows below.
@@ -34,11 +34,39 @@ In `pango/pango-layout.c` and `pango/pango-layout-private.h`:
    of counted from the item start each time; and `pango_layout_copy` gives the copy the
    cache when the context hasn't changed. GtkLabel measures each new width on a copy of
    its layout, which before this started from scratch.
+4. **Glyph extents kept** (after `shape-cache-2`): a layout that is laid out again at
+   other widths keeps the extents of the glyphs it asked its fonts for (a small table per
+   font, at most 1024 glyphs each), so the extents of every run at the end of a re-layout
+   no longer ask the font for each glyph. Same arithmetic, same results; dropped with the
+   rest of the cache, given to copies.
 
 No public API or ABI change; a GTK built against stock Pango runs against this build
-unchanged. `PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0` switch the two parts off (`PANGO_SHAPE_CACHE=0` also switches off point 3).
+unchanged. `PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0` switch the two parts off (`PANGO_SHAPE_CACHE=0` also switches off points 3 and 4).
 
 ## Numbers
+
+### Core i7-7700HQ laptop (2017), glyph extents (point 4)
+
+Measured on 2026-12-11 on the same 2017 laptop as below, `shape-cache-2` against the
+`shape-cache` branch with point 4, release builds side by side; five interleaved rounds,
+min-max (median). The machine wasn't idle: an Android emulator, a JVM and clamd used
+about 1.2 cores throughout (load 0.9-2.0 on 8 threads). µs per re-layout of the
+150-character paragraph:
+
+| | `shape-cache-2` | with glyph extents |
+|---|---|---|
+| Wrapped | 11.4-12.2 (11.7) | **10.1-10.8 (10.3)** |
+| Ellipsized after 2 lines | 10.9-11.9 (11.1) | 10.1-11.2 (10.4) |
+| `GtkLabel`, wrapped, a width it measured before | 10.3-11.3 (11.1) | **9.3-10.5 (10.0)** |
+| `GtkLabel`, wrapped, a new width | 23.5-26.2 (25.7) | **21.9-23.8 (23.1)** |
+| `GtkLabel`, ellipsized, a width it measured before | 11.5-12.9 (12.3) | 11.2-12.9 (11.3) |
+| `GtkLabel`, ellipsized, a new width | 34.9-40.6 (37.6) | 33.7-38.9 (36.0) |
+
+The glyph loop of the run extents (one font call per glyph) was about a quarter of a
+wrapped re-layout: 2.2 of 8.1 µs in a C loop over the same text in Ubuntu Sans 11. With
+the tables it takes 1.3 µs; the rest of it is the arithmetic, which stays the same. In gtk-smth's tile demo the difference is inside the
+spread between rounds (GPU: 5.22-5.39 against 5.21-5.55 ms of CPU per frame; with
+Cairo on half and a quarter core as well): text is small next to rendering there.
 
 ### Core i7-7700HQ laptop (2017), `shape-cache-2`
 
@@ -112,6 +140,16 @@ On the GPU and on half a core every build holds 59-60 fps; on a quarter core the
 - Negative controls: builds where a setter wrongly keeps the cache fail the check, and
   so do builds where `shape-cache-2`'s ellipsis cache ignores the attributes or a copy
   takes a stale cache.
+- Glyph extents (point 4): `tests/test-extents-cache.c` sweeps re-used layouts across
+  widths and line breaking settings (copies, font changes, vertical text, markup with
+  underlines and rises, shape attributes, missing glyphs, 1100 distinct CJK glyphs) and
+  compares every layout, line, run, cluster and character extent with a new layout and,
+  byte for byte, with the same sweep in a child process with `PANGO_SHAPE_CACHE=0`.
+  `pango_cache_check` now compares the ink and logical extents of the layout and every
+  line, run and cluster too: 9120 of 9120 (also on `shape-cache-2` and Pango 1.57). Both
+  fail on builds with one table for all fonts or a table that doesn't check the glyph;
+  the test also on wrong ink offsets, a wrong logical height and a wrong fallback when a
+  table is full. AddressSanitizer: clean.
 
 ## Using it
 
