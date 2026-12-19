@@ -45,6 +45,22 @@ unchanged. `PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0` switch the two pa
 
 ## Numbers
 
+### Ryzen AI 7 PRO 350 laptop, `shape-cache-3` at 120 Hz
+
+Measured on 2026-12-19 on the laptop below, `shape-cache-3` (`bb1ac70c`) against the system's Pango 1.57 and the fork with `PANGO_SHAPE_CACHE=0 PANGO_ELLIPSIZE_REUSE=0`, release builds side by side without installing. gtk-smth's benches at 120 Hz in a headless session, GSK's default renderer, scale 1, 10 s runs alternating between builds, 3-6 runs each, ranges over the runs; the machine idle. ms of wall time per frame:
+
+| | Pango 1.57 | this fork, cache off | this fork |
+|---|---|---|---|
+| `tiles` (34 cards, `GtkLabel`), µs per label re-layout | 14.5-15.4 | 13.3-13.9 | **3.0-3.4** |
+| `tiles`, frames re-laying out all 68 labels (median) | 2.2 | 2.1-2.2 | **1.4-1.5** |
+| `tiles`, frames over 8.33 ms per run | 0 | 0 | 0 |
+| `expensive` (~600 labels re-laid out a frame), µs per re-layout | 21.0-21.3 | 12.5-12.8 | **4.0-4.1** |
+| `expensive`, frames of a column switch (median) | 16.8-17.0 | 11.2-11.4 | **6.0-6.2** |
+| `expensive`, frames over 8.33 ms per run | 291-297 | 371-381 | **54-61** |
+| `expensive`, fps on screen | 82 | 99-100 | **119** |
+
+On this machine `tiles` fits 120 Hz with either Pango, at scale 1 and 2; with more text the fork makes the difference. (The cache-off build draws more frames than 1.57, so more of them land over 8.33 ms.) Settled frames are byte-identical with all three, at scale 1 and 2. Method, scale 2, Cairo and `long-list`: gtk-smth's [findings](https://github.com/iboalali/gtk-smth/blob/main/findings.md#the-pango-fork-at-120-hz-2026-12-19).
+
 ### Core i7-7700HQ laptop (2017), glyph extents (point 4)
 
 Measured on 2026-12-11 on the same 2017 laptop as below, `shape-cache-2` against the
