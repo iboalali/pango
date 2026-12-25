@@ -162,6 +162,79 @@ typedef enum
   WordNumbers
 } WordType;
 
+typedef struct
+{
+  guint8 type;
+  guint8 break_type;
+  guint8 script;
+} AsciiBreakProps;
+
+static AsciiBreakProps ascii_break_props[128];
+
+static gboolean
+break_fast_enabled (void)
+{
+  static gint enabled = -1;
+  gint val = g_atomic_int_get (&enabled);
+
+  if (G_UNLIKELY (val < 0))
+    {
+      val = g_strcmp0 (g_getenv ("PANGO_BREAK_FAST"), "0") != 0 ? 1 : 0;
+      g_atomic_int_set (&enabled, val);
+    }
+
+  return val != 0;
+}
+
+static void
+ensure_ascii_break_props (void)
+{
+  static gsize initialized = 0;
+
+  if (G_UNLIKELY (g_once_init_enter (&initialized)))
+    {
+      for (gunichar c = 0; c < 128; c++)
+        {
+          GUnicodeBreakType bt = g_unichar_break_type (c);
+          FIX_BREAK_TYPE (bt, c);
+          bt = BREAK_TYPE_SAFE (bt);
+          ascii_break_props[c].type = (guint8) g_unichar_type (c);
+          ascii_break_props[c].break_type = (guint8) bt;
+          ascii_break_props[c].script = (guint8) g_unichar_get_script (c);
+        }
+      g_once_init_leave (&initialized, 1);
+    }
+}
+
+static inline GUnicodeBreakType
+fast_unichar_break_type (gunichar wc)
+{
+  if (G_LIKELY (wc < 128))
+    return (GUnicodeBreakType) ascii_break_props[wc].break_type;
+  GUnicodeBreakType bt = g_unichar_break_type (wc);
+  FIX_BREAK_TYPE (bt, wc);
+  return BREAK_TYPE_SAFE (bt);
+}
+
+static inline gunichar
+fast_utf8_get_char (const char *p)
+{
+  unsigned char c = (unsigned char) *p;
+  return G_LIKELY (c < 0x80) ? (gunichar) c : g_utf8_get_char (p);
+}
+
+static inline const char *
+fast_utf8_next_char (const char *p)
+{
+  return G_LIKELY ((unsigned char) *p < 0x80) ? (p + 1) : g_utf8_next_char (p);
+}
+
+static inline gboolean
+is_ascii_letter (gunichar wc)
+{
+  return (wc >= 'a' && wc <= 'z') || (wc >= 'A' && wc <= 'Z');
+}
+
 static void
 default_break (const char    *text,
                int            length,
@@ -292,9 +365,14 @@ default_break (const char    *text,
 
   gboolean almost_done = FALSE;
   gboolean done = FALSE;
+  gboolean fast = break_fast_enabled ();
+  const char *text_end = (length >= 0) ? (text + length) : NULL;
 
   g_return_if_fail (length == 0 || text != NULL);
   g_return_if_fail (attrs != NULL);
+
+  if (fast)
+    ensure_ascii_break_props ();
 
   next = text;
   next_next = NULL;
@@ -314,14 +392,37 @@ default_break (const char    *text,
 #endif
     {
       next_wc = PARAGRAPH_SEPARATOR;
+      next_next_wc = PARAGRAPH_SEPARATOR;
       almost_done = TRUE;
     }
   else
-    next_wc = g_utf8_get_char (next);
+    {
+      next_wc = fast ? fast_utf8_get_char (next) : g_utf8_get_char (next);
+      if (fast)
+        {
+          next_next = fast_utf8_next_char (next);
+#ifdef ENABLE_UNICODE_ZERO_CODE_POINT_TEST_CASE
+          if ((text_end && next_next >= text_end) || (length == -1 && *next_next == '\0'))
+#else
+          if ((text_end && next_next >= text_end) || *next_next == '\0')
+#endif
+            next_next_wc = PARAGRAPH_SEPARATOR;
+          else
+            next_next_wc = fast_utf8_get_char (next_next);
+        }
+    }
 
-  next_break_type = g_unichar_break_type (next_wc);
-  FIX_BREAK_TYPE (next_break_type, next_wc);
-  next_break_type = BREAK_TYPE_SAFE (next_break_type);
+  if (fast)
+    {
+      next_break_type = fast_unichar_break_type (next_wc);
+      next_next_break_type = fast_unichar_break_type (next_next_wc);
+    }
+  else
+    {
+      next_break_type = g_unichar_break_type (next_wc);
+      FIX_BREAK_TYPE (next_break_type, next_wc);
+      next_break_type = BREAK_TYPE_SAFE (next_break_type);
+    }
 
   for (i = 0; !done ; i++)
     {
@@ -355,6 +456,43 @@ default_break (const char    *text,
 	  next_wc = 0;
 	  next_break_type = G_UNICODE_BREAK_UNKNOWN;
 	  done = TRUE;
+	}
+      else if (fast)
+	{
+	  next = next_next;
+	  next_wc = next_next_wc;
+	  next_break_type = next_next_break_type;
+
+#ifdef ENABLE_UNICODE_ZERO_CODE_POINT_TEST_CASE
+	  if ((text_end && next >= text_end) || (length == -1 && *next == '\0'))
+#else
+	  if ((text_end && next >= text_end) || *next == '\0')
+#endif
+	    {
+	      next_wc = PARAGRAPH_SEPARATOR;
+	      next_next_wc = PARAGRAPH_SEPARATOR;
+	      next_break_type = G_UNICODE_BREAK_MANDATORY;
+	      next_next_break_type = G_UNICODE_BREAK_MANDATORY;
+	      almost_done = TRUE;
+	    }
+	  else
+	    {
+	      next_next = fast_utf8_next_char (next);
+#ifdef ENABLE_UNICODE_ZERO_CODE_POINT_TEST_CASE
+	      if ((text_end && next_next >= text_end) || (length == -1 && *next_next == '\0'))
+#else
+	      if ((text_end && next_next >= text_end) || *next_next == '\0')
+#endif
+		{
+		  next_next_wc = PARAGRAPH_SEPARATOR;
+		  next_next_break_type = G_UNICODE_BREAK_MANDATORY;
+		}
+	      else
+		{
+		  next_next_wc = fast_utf8_get_char (next_next);
+		  next_next_break_type = fast_unichar_break_type (next_next_wc);
+		}
+	    }
 	}
       else
 	{
@@ -398,7 +536,56 @@ default_break (const char    *text,
 	  next_next_break_type = BREAK_TYPE_SAFE (next_next_break_type);
 	}
 
-      type = g_unichar_type (wc);
+      /* Fast path for consecutive ASCII letters inside a Latin word */
+      if (G_LIKELY (fast &&
+                    i > 0 &&
+                    is_ascii_letter (wc) &&
+                    is_ascii_letter (prev_wc) &&
+                    prev_GB_type == GB_Other &&
+                    prev_WB_type == WB_ALetter &&
+                    prev_LB_type == LB_Other &&
+                    prev_break_type == G_UNICODE_BREAK_ALPHABETIC &&
+                    prev_script == PANGO_SCRIPT_LATIN &&
+                    !met_Extended_Pictographic &&
+                    !met_InCB_Consonant &&
+                    !met_InCB_Consonant_Linker &&
+                    !met_LB15a &&
+                    !met_Ext_Pict_Unassigned &&
+                    !prev_space_or_hyphen &&
+                    current_word_type == WordLetters &&
+                    !attrs[i - 1].is_white))
+        {
+          attrs[i] = (PangoLogAttr) {
+            .is_char_break = 1,
+            .is_cursor_position = 1,
+            .break_inserts_hyphen = 1,
+          };
+
+          prev_prev_WB_type = WB_ALetter;
+          prev_WB_type = WB_ALetter;
+          prev_WB_i = i;
+
+          prev_prev_LB_type = LB_Other;
+          prev_LB_type = LB_Other;
+          prev_prev_break_type = G_UNICODE_BREAK_ALPHABETIC;
+          prev_break_type = G_UNICODE_BREAK_ALPHABETIC;
+          prev_LB_i = i;
+          prev_jamo = NO_JAMO;
+
+          last_word_letter = wc;
+          if (last_sentence_start == -1)
+            last_sentence_start = i - 1;
+          last_non_space = i;
+
+          prev_space_or_hyphen = FALSE;
+          prev_prev_wc = prev_wc;
+          prev_wc = wc;
+          prev_script = PANGO_SCRIPT_LATIN;
+          base_character = wc;
+          continue;
+        }
+
+      type = (fast && wc < 128) ? (GUnicodeType) ascii_break_props[wc].type : g_unichar_type (wc);
       jamo = JAMO_TYPE (break_type);
 
       /* Determine wheter this forms a Hangul syllable with prev. */
@@ -434,7 +621,7 @@ default_break (const char    *text,
       /* Just few spaces have variable width. So explicitly mark them.
        */
       attrs[i].is_expandable_space = (0x0020 == wc || 0x00A0 == wc);
-      is_Extended_Pictographic =
+      is_Extended_Pictographic = (fast && wc < 128) ? FALSE :
 	_pango_Is_Emoji_Extended_Pictographic (wc);
 
 
@@ -622,10 +809,12 @@ default_break (const char    *text,
 	  met_Extended_Pictographic = TRUE;
 
 	if (met_InCB_Consonant && !met_InCB_Consonant_Linker &&
+	    (!fast || wc >= 128) &&
 	    _pango_is_Indic_Conjunct_Break_Linker(wc))
 	      met_InCB_Consonant_Linker = TRUE; /* Rule GB9c */
 
 	if (!met_InCB_Consonant && !met_InCB_Consonant_Linker &&
+	    (!fast || wc >= 128) &&
 	    _pango_is_Indic_Conjunct_Break_Consonant(wc))
 	      met_InCB_Consonant = TRUE; /* Rule GB9c */
 
@@ -637,8 +826,9 @@ default_break (const char    *text,
 	    attrs[i].backspace_deletes_character = BACKSPACE_DELETES_CHARACTER (base_character);
 
 	    /* Dependent Vowels for Indic language */
-	    if (_pango_is_Virama (prev_wc) ||
-		_pango_is_Vowel_Dependent (prev_wc))
+	    if ((!fast || prev_wc >= 128) &&
+		(_pango_is_Virama (prev_wc) ||
+		 _pango_is_Vowel_Dependent (prev_wc)))
 	      attrs[i].backspace_deletes_character = TRUE;
           }
 	else
@@ -647,7 +837,7 @@ default_break (const char    *text,
 	prev_GB_type = GB_type;
       }
 
-      script = (PangoScript)g_unichar_get_script (wc);
+      script = (fast && wc < 128) ? (PangoScript) ascii_break_props[wc].script : (PangoScript)g_unichar_get_script (wc);
       /* ---- UAX#29 Word Boundaries ---- */
       {
 	is_word_boundary = FALSE;
@@ -1490,21 +1680,21 @@ default_break (const char    *text,
 	    break_op = BREAK_ALLOWED; /* Rule LB20 */
 
 	  /* Rule LB19a */
-	  if (!_pango_is_EastAsianWide(prev_wc) &&
-	      break_type == G_UNICODE_BREAK_QUOTATION)
-	    break_op = BREAK_PROHIBITED;
+	  if (break_type == G_UNICODE_BREAK_QUOTATION)
+	    {
+	      if ((fast && prev_wc < 128) || !_pango_is_EastAsianWide(prev_wc))
+		break_op = BREAK_PROHIBITED;
+	      if (done || (fast && next_wc < 128) || !_pango_is_EastAsianWide(next_wc))
+		break_op = BREAK_PROHIBITED;
+	    }
 
-	  if (break_type == G_UNICODE_BREAK_QUOTATION &&
-	      (!_pango_is_EastAsianWide(next_wc) || done))
-	    break_op = BREAK_PROHIBITED;
-
-	  if (prev_break_type == G_UNICODE_BREAK_QUOTATION &&
-	      !_pango_is_EastAsianWide(wc))
-	    break_op = BREAK_PROHIBITED;
-
-	  if ((prev_LB_i == 0 || !_pango_is_EastAsianWide(prev_prev_wc)) &&
-	      prev_break_type == G_UNICODE_BREAK_QUOTATION)
-	    break_op = BREAK_PROHIBITED;
+	  if (prev_break_type == G_UNICODE_BREAK_QUOTATION)
+	    {
+	      if ((fast && wc < 128) || !_pango_is_EastAsianWide(wc))
+		break_op = BREAK_PROHIBITED;
+	      if (prev_LB_i == 0 || (fast && prev_prev_wc < 128) || !_pango_is_EastAsianWide(prev_prev_wc))
+		break_op = BREAK_PROHIBITED;
+	    }
 
 	  /* Rule LB19 */
 	  if (break_type == G_UNICODE_BREAK_QUOTATION &&
@@ -1627,8 +1817,8 @@ default_break (const char    *text,
 	    }
 	  else
 	    {
-	      if (_pango_Is_Emoji_Extended_Pictographic (wc) &&
-		  g_unichar_type (wc) == G_UNICODE_UNASSIGNED)
+	      if (is_Extended_Pictographic &&
+		  type == G_UNICODE_UNASSIGNED)
 		met_Ext_Pict_Unassigned = TRUE;
 	    }
 
