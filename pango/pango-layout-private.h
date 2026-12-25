@@ -23,6 +23,7 @@
 #define __PANGO_LAYOUT_PRIVATE_H__
 
 #include <pango/pango-layout.h>
+#include <pango/pango-renderer.h>
 
 G_BEGIN_DECLS
 
@@ -178,6 +179,13 @@ void     _pango_layout_get_iter (PangoLayout     *layout,
                                  PangoLayoutIter *iter);
 
 void     _pango_layout_iter_destroy (PangoLayoutIter *iter);
+
+gboolean _pango_draw_fast_enabled (void);
+
+void     _pango_layout_draw_walk (PangoLayout   *layout,
+                                  PangoRenderer *renderer,
+                                  int            x,
+                                  int            y);
 
 G_END_DECLS
 

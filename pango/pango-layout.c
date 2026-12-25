@@ -8514,6 +8514,81 @@ _pango_layout_iter_destroy (PangoLayoutIter *iter)
   g_object_unref (iter->layout);
 }
 
+gboolean
+_pango_draw_fast_enabled (void)
+{
+  static gint enabled = -1;
+  gint val = g_atomic_int_get (&enabled);
+
+  if (G_UNLIKELY (val < 0))
+    {
+      val = g_strcmp0 (g_getenv ("PANGO_DRAW_FAST"), "0") != 0 ? 1 : 0;
+      g_atomic_int_set (&enabled, val);
+    }
+
+  return val != 0;
+}
+
+void
+_pango_layout_draw_walk (PangoLayout   *layout,
+                         PangoRenderer *renderer,
+                         int            x,
+                         int            y)
+{
+  GSList *line_list;
+  int y_offset = 0;
+  int baseline = 0;
+  int layout_width;
+
+  g_object_ref (layout);
+  pango_layout_check_lines (layout);
+
+  if (layout->width == -1)
+    {
+      gboolean need_width = FALSE;
+      if (layout->auto_dir)
+        {
+          for (line_list = layout->lines; line_list && !need_width; line_list = line_list->next)
+            if (get_alignment (layout, line_list->data) != PANGO_ALIGN_LEFT)
+              need_width = TRUE;
+        }
+      else if (layout->alignment != PANGO_ALIGN_LEFT)
+        need_width = TRUE;
+
+      if (need_width)
+        {
+          PangoRectangle logical;
+          pango_layout_get_extents_internal (layout, NULL, &logical, NULL);
+          layout_width = logical.width;
+        }
+      else
+        layout_width = -1;
+    }
+  else
+    layout_width = layout->width;
+
+  for (line_list = layout->lines; line_list; line_list = line_list->next)
+    {
+      PangoLayoutLine *line = line_list->data;
+      PangoRectangle line_logical;
+
+      get_line_extents_layout_coords (layout, line,
+                                      layout_width, y_offset,
+                                      &baseline,
+                                      NULL,
+                                      &line_logical);
+
+      pango_renderer_draw_layout_line (renderer,
+                                       line,
+                                       x + line_logical.x,
+                                       y + baseline);
+
+      y_offset = line_logical.y + line_logical.height + layout->spacing;
+    }
+
+  g_object_unref (layout);
+}
+
 /**
  * pango_layout_iter_free:
  * @iter: (nullable): a `PangoLayoutIter`, may be %NULL

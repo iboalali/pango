@@ -1221,6 +1221,21 @@ _pango_cairo_do_layout_line (cairo_t          *cr,
   release_renderer (crenderer);
 }
 
+static gboolean
+cairo_draw_fast_enabled (void)
+{
+  static gint enabled = -1;
+  gint val = g_atomic_int_get (&enabled);
+
+  if (G_UNLIKELY (val < 0))
+    {
+      val = g_strcmp0 (g_getenv ("PANGO_DRAW_FAST"), "0") != 0 ? 1 : 0;
+      g_atomic_int_set (&enabled, val);
+    }
+
+  return val != 0;
+}
+
 static void
 _pango_cairo_do_layout (cairo_t              *cr,
                         PangoLayout          *layout,
@@ -1236,8 +1251,87 @@ _pango_cairo_do_layout (cairo_t              *cr,
   crenderer->do_path = do_path;
   save_current_point (crenderer);
 
+  if (!do_path && cairo_draw_fast_enabled () &&
+      pango_layout_get_line_count (layout) > 4)
+    {
+      PangoContext *ctx = pango_layout_get_context (layout);
+      if (!PANGO_GRAVITY_IS_VERTICAL (pango_context_get_gravity (ctx)) &&
+          pango_context_get_matrix (ctx) == NULL)
+        {
+          double cx1, cy1, cx2, cy2;
+          PangoRectangle lay_ink, lay_log;
+
+          cairo_clip_extents (cr, &cx1, &cy1, &cx2, &cy2);
+          pango_layout_get_extents (layout, &lay_ink, &lay_log);
+
+          double clip_y1 = cy1 - crenderer->y_offset - 2.0;
+          double clip_y2 = cy2 - crenderer->y_offset + 2.0;
+          double top = (double) MIN (lay_ink.y, lay_log.y) / PANGO_SCALE;
+          double bot = (double) MAX (lay_ink.y + lay_ink.height,
+                                     lay_log.y + lay_log.height) / PANGO_SCALE;
+
+          if (bot < clip_y1 || top > clip_y2)
+            goto done;
+
+          if (top < clip_y1 || bot > clip_y2)
+            {
+              /* Only part of the layout is inside the clip: skip invisible lines */
+              if (!renderer->active_count)
+                pango_renderer_set_matrix (renderer, NULL);
+              pango_renderer_activate (renderer);
+
+              if (pango_layout_get_alignment (layout) == PANGO_ALIGN_LEFT &&
+                  !pango_layout_get_auto_dir (layout) &&
+                  pango_layout_get_indent (layout) == 0 &&
+                  pango_layout_get_line_spacing (layout) == 0.0f)
+                {
+                  int spacing = pango_layout_get_spacing (layout);
+                  int y_offset = 0;
+                  for (GSList *l = pango_layout_get_lines_readonly (layout); l; l = l->next)
+                    {
+                      PangoLayoutLine *line = l->data;
+                      PangoRectangle ink, log;
+
+                      pango_layout_line_get_extents (line, &ink, &log);
+                      int baseline = y_offset - log.y;
+                      double ltop = (double) (baseline + MIN (ink.y, log.y)) / PANGO_SCALE;
+                      double lbot = (double) (baseline + MAX (ink.y + ink.height, log.y + log.height)) / PANGO_SCALE;
+
+                      if (lbot >= clip_y1 && ltop <= clip_y2)
+                        pango_renderer_draw_layout_line (renderer, line, 0, baseline);
+
+                      y_offset = baseline + log.y + log.height + spacing;
+                    }
+                }
+              else
+                {
+                  PangoLayoutIter *iter = pango_layout_get_iter (layout);
+                  do
+                    {
+                      PangoRectangle ink, log;
+                      PangoLayoutLine *line = pango_layout_iter_get_line_readonly (iter);
+                      int baseline = pango_layout_iter_get_baseline (iter);
+
+                      pango_layout_iter_get_line_extents (iter, &ink, &log);
+                      double ltop = (double) MIN (ink.y, log.y) / PANGO_SCALE;
+                      double lbot = (double) MAX (ink.y + ink.height, log.y + log.height) / PANGO_SCALE;
+
+                      if (lbot >= clip_y1 && ltop <= clip_y2)
+                        pango_renderer_draw_layout_line (renderer, line, log.x, baseline);
+                    }
+                  while (pango_layout_iter_next_line (iter));
+                  pango_layout_iter_free (iter);
+                }
+
+              pango_renderer_deactivate (renderer);
+              goto done;
+            }
+        }
+    }
+
   pango_renderer_draw_layout (renderer, layout, 0, 0);
 
+done:
   restore_current_point (crenderer);
 
   release_renderer (crenderer);

@@ -188,27 +188,34 @@ pango_renderer_draw_layout (PangoRenderer *renderer,
 
   pango_renderer_activate (renderer);
 
-  _pango_layout_get_iter (layout, &iter);
-
-  do
+  if (_pango_draw_fast_enabled ())
     {
-      PangoRectangle   logical_rect;
-      PangoLayoutLine *line;
-      int              baseline;
-
-      line = pango_layout_iter_get_line_readonly (&iter);
-
-      pango_layout_iter_get_line_extents (&iter, NULL, &logical_rect);
-      baseline = pango_layout_iter_get_baseline (&iter);
-
-      pango_renderer_draw_layout_line (renderer,
-                                       line,
-                                       x + logical_rect.x,
-                                       y + baseline);
+      _pango_layout_draw_walk (layout, renderer, x, y);
     }
-  while (pango_layout_iter_next_line (&iter));
+  else
+    {
+      _pango_layout_get_iter (layout, &iter);
 
-  _pango_layout_iter_destroy (&iter);
+      do
+        {
+          PangoRectangle   logical_rect;
+          PangoLayoutLine *line;
+          int              baseline;
+
+          line = pango_layout_iter_get_line_readonly (&iter);
+
+          pango_layout_iter_get_line_extents (&iter, NULL, &logical_rect);
+          baseline = pango_layout_iter_get_baseline (&iter);
+
+          pango_renderer_draw_layout_line (renderer,
+                                           line,
+                                           x + logical_rect.x,
+                                           y + baseline);
+        }
+      while (pango_layout_iter_next_line (&iter));
+
+      _pango_layout_iter_destroy (&iter);
+    }
 
   pango_renderer_deactivate (renderer);
 }
@@ -647,6 +654,13 @@ pango_renderer_draw_layout_line (PangoRenderer   *renderer,
             pango_glyph_string_extents (run->glyphs, run->item->analysis.font, ink, logical);
           if (logical)
             glyph_string_width = logical_rect.width;
+          else if (_pango_draw_fast_enabled () &&
+                   l->next == NULL &&
+                   !renderer->priv->color_set[PANGO_RENDER_PART_BACKGROUND] &&
+                   state.underline == PANGO_UNDERLINE_NONE &&
+                   state.overline == PANGO_OVERLINE_NONE &&
+                   !state.strikethrough)
+            glyph_string_width = 0;
           else
             glyph_string_width = pango_glyph_string_get_width (run->glyphs);
         }
