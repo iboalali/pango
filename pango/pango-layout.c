@@ -3285,18 +3285,31 @@ shape_cache_enabled (void)
   return enabled;
 }
 
-/* The extents of the glyphs of one font, kept with the shaping cache so
- * that the run extents at the end of a re-layout don't ask the font for
- * every glyph again. Keyed by font and glyph: a font's glyph extents don't
- * change, so an entry can't go stale; the tables go with the rest of the
- * cache only to bound their memory. Only what
- * pango_glyph_string_extents_range() uses is kept: the ink rectangle and
- * the logical rectangle's y and height.
+/* Per-font glyph extents cache: direct lock-free array for glyph < 256,
+ * bounded mutex-protected open-addressed table (up to 1024 entries) for
+ * higher glyph IDs. Stored on the PangoFont via qdata so every layout
+ * (including first layout) shares one table per font with zero per-layout
+ * memory overhead. PANGO_FONT_EXTENTS_CACHE=0 disables it.
  */
 #define GLYPH_EXTENTS_FREE PANGO_GLYPH_INVALID_INPUT /* has the unknown flag: never a key */
+#define GLYPH_EXTENTS_DIRECT_SIZE 256
 #define GLYPH_EXTENTS_MIN_SIZE 64
 #define GLYPH_EXTENTS_MAX_SIZE 1024
-#define GLYPH_EXTENTS_MAX_FONTS 8
+
+static gboolean
+font_extents_cache_enabled (void)
+{
+  static gint enabled = -1;
+  gint val = g_atomic_int_get (&enabled);
+
+  if (G_UNLIKELY (val < 0))
+    {
+      val = g_strcmp0 (g_getenv ("PANGO_FONT_EXTENTS_CACHE"), "0") != 0 ? 1 : 0;
+      g_atomic_int_set (&enabled, val);
+    }
+
+  return val != 0;
+}
 
 typedef struct
 {
@@ -3308,38 +3321,27 @@ typedef struct
 
 typedef struct
 {
-  PangoFont *font;
-  guint size;                   /* a power of two */
+  GMutex lock;
+  GlyphExtentsEntry direct[GLYPH_EXTENTS_DIRECT_SIZE];
+  gint direct_valid[GLYPH_EXTENTS_DIRECT_SIZE];
+  guint size;                   /* power of two, 0 until first glyph >= 256 */
   guint used;
   GlyphExtentsEntry *entries;
-} GlyphExtentsCache;
+} FontGlyphExtentsCache;
 
 static void
-glyph_extents_cache_free (gpointer data)
+font_glyph_extents_cache_free (gpointer data)
 {
-  GlyphExtentsCache *cache = data;
+  FontGlyphExtentsCache *cache = data;
 
-  g_object_unref (cache->font);
   g_free (cache->entries);
+  g_mutex_clear (&cache->lock);
   g_free (cache);
 }
 
-static GlyphExtentsCache *
-glyph_extents_cache_copy (const GlyphExtentsCache *src)
-{
-  GlyphExtentsCache *cache = g_new (GlyphExtentsCache, 1);
-
-  cache->font = g_object_ref (src->font);
-  cache->size = src->size;
-  cache->used = src->used;
-  cache->entries = g_memdup2 (src->entries, sizeof (GlyphExtentsEntry) * src->size);
-
-  return cache;
-}
-
 static void
-glyph_extents_cache_alloc (GlyphExtentsCache *cache,
-                           guint              size)
+font_glyph_extents_cache_alloc_locked (FontGlyphExtentsCache *cache,
+                                       guint                  size)
 {
   cache->size = size;
   cache->used = 0;
@@ -3349,8 +3351,8 @@ glyph_extents_cache_alloc (GlyphExtentsCache *cache,
 }
 
 static inline guint
-glyph_extents_slot (const GlyphExtentsCache *cache,
-                    PangoGlyph               glyph)
+font_glyph_extents_slot_locked (const FontGlyphExtentsCache *cache,
+                                PangoGlyph                   glyph)
 {
   guint mask = cache->size - 1;
   guint i = glyph & mask;
@@ -3363,98 +3365,135 @@ glyph_extents_slot (const GlyphExtentsCache *cache,
 }
 
 static void
-glyph_extents_cache_grow (GlyphExtentsCache *cache)
+font_glyph_extents_cache_grow_locked (FontGlyphExtentsCache *cache)
 {
   GlyphExtentsEntry *old = cache->entries;
   guint old_size = cache->size;
 
-  glyph_extents_cache_alloc (cache, old_size * 2);
+  font_glyph_extents_cache_alloc_locked (cache, old_size * 2);
   for (guint i = 0; i < old_size; i++)
     if (old[i].glyph != GLYPH_EXTENTS_FREE)
       {
-        cache->entries[glyph_extents_slot (cache, old[i].glyph)] = old[i];
+        cache->entries[font_glyph_extents_slot_locked (cache, old[i].glyph)] = old[i];
         cache->used++;
       }
 
   g_free (old);
 }
 
-/* The extents of @glyph in the cache's font, as pango_font_get_glyph_extents()
- * gives them; @scratch holds them when they aren't kept. */
-static inline const GlyphExtentsEntry *
-glyph_extents_lookup (GlyphExtentsCache *cache,
-                      PangoGlyph         glyph,
-                      GlyphExtentsEntry *scratch)
+static FontGlyphExtentsCache *
+get_font_glyph_extents_cache (PangoFont *font)
 {
-  PangoRectangle logical;
-  guint i = 0;
+  static GQuark quark = 0;
+  FontGlyphExtentsCache *cache;
 
-  if (G_LIKELY (!(glyph & PANGO_GLYPH_UNKNOWN_FLAG)))
+  if (G_UNLIKELY (!quark))
+    quark = g_quark_from_static_string ("pango-font-glyph-extents-cache");
+
+retry:
+  cache = g_object_get_qdata (G_OBJECT (font), quark);
+  if (G_UNLIKELY (!cache))
     {
-      i = glyph_extents_slot (cache, glyph);
-      if (G_LIKELY (cache->entries[i].glyph == glyph))
-        return &cache->entries[i];
+      cache = g_new0 (FontGlyphExtentsCache, 1);
+      g_mutex_init (&cache->lock);
+      if (!g_object_replace_qdata (G_OBJECT (font), quark, NULL,
+                                   cache, font_glyph_extents_cache_free, NULL))
+        {
+          font_glyph_extents_cache_free (cache);
+          goto retry;
+        }
     }
-
-  pango_font_get_glyph_extents (cache->font, glyph, &scratch->ink, &logical);
-  scratch->glyph = glyph;
-  scratch->logical_y = logical.y;
-  scratch->logical_height = logical.height;
-
-  if (glyph & PANGO_GLYPH_UNKNOWN_FLAG)
-    return scratch;
-
-  if ((cache->used + 1) * 2 > cache->size)
-    {
-      if (cache->size >= GLYPH_EXTENTS_MAX_SIZE)
-        return scratch;
-      glyph_extents_cache_grow (cache);
-      i = glyph_extents_slot (cache, glyph);
-    }
-
-  cache->entries[i] = *scratch;
-  cache->used++;
-
-  return &cache->entries[i];
-}
-
-static GlyphExtentsCache *
-glyph_extents_cache_for_font (PangoLayout *layout,
-                              PangoFont   *font)
-{
-  GlyphExtentsCache *cache;
-
-  /* Only layouts that are laid out again at other widths (or their copies)
-   * keep tables; a layout laid out once asks the fonts, as before. */
-  if (!layout->extents_cache)
-    {
-      if (!layout->reflowed)
-        return NULL;
-      layout->extents_cache = g_ptr_array_new_with_free_func (glyph_extents_cache_free);
-    }
-
-  for (guint i = 0; i < layout->extents_cache->len; i++)
-    {
-      cache = g_ptr_array_index (layout->extents_cache, i);
-      if (cache->font == font)
-        return cache;
-    }
-
-  if (layout->extents_cache->len >= GLYPH_EXTENTS_MAX_FONTS)
-    return NULL;
-
-  cache = g_new (GlyphExtentsCache, 1);
-  cache->font = g_object_ref (font);
-  glyph_extents_cache_alloc (cache, GLYPH_EXTENTS_MIN_SIZE);
-  g_ptr_array_add (layout->extents_cache, cache);
 
   return cache;
 }
 
-/* pango_glyph_string_extents_range(), with the glyph extents from @layout's
- * cache. The same arithmetic in the same order, so the same result. */
+static inline const GlyphExtentsEntry *
+font_glyph_extents_lookup (FontGlyphExtentsCache *cache,
+                           PangoFont             *font,
+                           PangoGlyph             glyph,
+                           GlyphExtentsEntry     *scratch)
+{
+  PangoRectangle logical;
+
+  if (G_LIKELY (glyph < GLYPH_EXTENTS_DIRECT_SIZE))
+    {
+      if (G_LIKELY (g_atomic_int_get (&cache->direct_valid[glyph])))
+        return &cache->direct[glyph];
+
+      pango_font_get_glyph_extents (font, glyph, &scratch->ink, &logical);
+      scratch->glyph = glyph;
+      scratch->logical_y = logical.y;
+      scratch->logical_height = logical.height;
+
+      g_mutex_lock (&cache->lock);
+      if (!g_atomic_int_get (&cache->direct_valid[glyph]))
+        {
+          cache->direct[glyph] = *scratch;
+          g_atomic_int_set (&cache->direct_valid[glyph], 1);
+        }
+      g_mutex_unlock (&cache->lock);
+      return &cache->direct[glyph];
+    }
+
+  if (G_UNLIKELY (glyph & PANGO_GLYPH_UNKNOWN_FLAG))
+    {
+      pango_font_get_glyph_extents (font, glyph, &scratch->ink, &logical);
+      scratch->glyph = glyph;
+      scratch->logical_y = logical.y;
+      scratch->logical_height = logical.height;
+      return scratch;
+    }
+
+  g_mutex_lock (&cache->lock);
+  if (cache->entries)
+    {
+      guint i = font_glyph_extents_slot_locked (cache, glyph);
+      if (cache->entries[i].glyph == glyph)
+        {
+          *scratch = cache->entries[i];
+          g_mutex_unlock (&cache->lock);
+          return scratch;
+        }
+    }
+  g_mutex_unlock (&cache->lock);
+
+  pango_font_get_glyph_extents (font, glyph, &scratch->ink, &logical);
+  scratch->glyph = glyph;
+  scratch->logical_y = logical.y;
+  scratch->logical_height = logical.height;
+
+  g_mutex_lock (&cache->lock);
+  if (!cache->entries)
+    font_glyph_extents_cache_alloc_locked (cache, GLYPH_EXTENTS_MIN_SIZE);
+
+  guint i = font_glyph_extents_slot_locked (cache, glyph);
+  if (cache->entries[i].glyph != glyph)
+    {
+      if ((cache->used + 1) * 2 > cache->size)
+        {
+          if (cache->size < GLYPH_EXTENTS_MAX_SIZE)
+            {
+              font_glyph_extents_cache_grow_locked (cache);
+              i = font_glyph_extents_slot_locked (cache, glyph);
+              cache->entries[i] = *scratch;
+              cache->used++;
+            }
+        }
+      else
+        {
+          cache->entries[i] = *scratch;
+          cache->used++;
+        }
+    }
+  g_mutex_unlock (&cache->lock);
+
+  return scratch;
+}
+
+/* pango_glyph_string_extents_range(), backed by the per-font glyph extents
+ * cache. Same arithmetic in the same order, so the same result. */
 static void
-layout_glyph_string_extents_range (PangoLayout      *layout,
+layout_glyph_string_extents_range (PangoLayout      *layout G_GNUC_UNUSED,
                                    PangoGlyphString *glyphs,
                                    int               start,
                                    int               end,
@@ -3462,12 +3501,11 @@ layout_glyph_string_extents_range (PangoLayout      *layout,
                                    PangoRectangle   *ink_rect,
                                    PangoRectangle   *logical_rect)
 {
-  GlyphExtentsCache *cache;
+  FontGlyphExtentsCache *cache;
   int x_pos = 0;
   int i;
 
-  if (!layout || !font || !shape_cache_enabled () ||
-      !(cache = glyph_extents_cache_for_font (layout, font)))
+  if (!font || !font_extents_cache_enabled () || !shape_cache_enabled ())
     {
       pango_glyph_string_extents_range (glyphs, start, end, font, ink_rect, logical_rect);
       return;
@@ -3477,6 +3515,8 @@ layout_glyph_string_extents_range (PangoLayout      *layout,
 
   if (G_UNLIKELY (!ink_rect && !logical_rect))
     return;
+
+  cache = get_font_glyph_extents_cache (font);
 
   if (ink_rect)
     {
@@ -3497,7 +3537,7 @@ layout_glyph_string_extents_range (PangoLayout      *layout,
   for (i = start; i < end; i++)
     {
       GlyphExtentsEntry scratch;
-      const GlyphExtentsEntry *e = glyph_extents_lookup (cache, glyphs->glyphs[i].glyph, &scratch);
+      const GlyphExtentsEntry *e = font_glyph_extents_lookup (cache, font, glyphs->glyphs[i].glyph, &scratch);
       const PangoRectangle *glyph_ink = &e->ink;
       PangoGlyphGeometry *geometry = &glyphs->glyphs[i].geometry;
 
@@ -3548,16 +3588,36 @@ layout_glyph_string_extents_range (PangoLayout      *layout,
     }
 }
 
-static void
-free_item_list (gpointer data)
+typedef struct
 {
-  g_list_free_full (data, (GDestroyNotify) pango_item_free);
+  GList *items;
+  int delimiter_index;
+  int next_para_index;
+  int num_chars;
+  PangoDirection base_dir;
+} CachedParagraph;
+
+static void
+cached_paragraph_free (gpointer data)
+{
+  CachedParagraph *cp = data;
+  g_list_free_full (cp->items, (GDestroyNotify) pango_item_free);
+  g_slice_free (CachedParagraph, cp);
 }
 
 static GList *
 copy_item_list (GList *items)
 {
   return g_list_copy_deep (items, (GCopyFunc) pango_item_copy, NULL);
+}
+
+static CachedParagraph *
+cached_paragraph_copy (const CachedParagraph *src)
+{
+  CachedParagraph *cp = g_slice_new (CachedParagraph);
+  *cp = *src;
+  cp->items = copy_item_list (src->items);
+  return cp;
 }
 
 static void
@@ -3587,9 +3647,6 @@ pango_layout_clear_shape_cache (PangoLayout *layout)
         }
       g_clear_pointer (&layout->ellipsis_cache, g_array_unref);
     }
-
-  g_clear_pointer (&layout->extents_cache, g_ptr_array_unref);
-  layout->reflowed = FALSE;
 }
 
 /* Give @dest the shaped text of @src, which has the same text, attributes
@@ -3601,16 +3658,20 @@ pango_layout_copy_shape_cache (PangoLayout *dest,
                                PangoLayout *src)
 {
   if (!shape_cache_enabled () ||
-      !src->log_attrs || !src->log_attrs_complete || !src->item_cache ||
+      !src->log_attrs || !src->log_attrs_complete ||
       src->context_serial != pango_context_get_serial (src->context))
     return;
 
   dest->log_attrs = g_memdup2 (src->log_attrs, sizeof (PangoLogAttr) * (src->n_chars + 1));
   dest->log_attrs_complete = TRUE;
 
-  dest->item_cache = g_ptr_array_new_with_free_func (free_item_list);
+  if (!src->item_cache)
+    return;
+
+  dest->item_cache = g_ptr_array_new_with_free_func (cached_paragraph_free);
   for (guint i = 0; i < src->item_cache->len; i++)
-    g_ptr_array_add (dest->item_cache, copy_item_list (g_ptr_array_index (src->item_cache, i)));
+    g_ptr_array_add (dest->item_cache,
+                     cached_paragraph_copy (g_ptr_array_index (src->item_cache, i)));
 
   dest->glyph_cache = g_array_sized_new (FALSE, FALSE, sizeof (ShapeCacheEntry), src->glyph_cache->len);
   for (guint i = 0; i < src->glyph_cache->len; i++)
@@ -3631,14 +3692,6 @@ pango_layout_copy_shape_cache (PangoLayout *dest,
         }
 
       g_array_append_val (dest->glyph_cache, copy);
-    }
-
-  if (src->extents_cache)
-    {
-      dest->extents_cache = g_ptr_array_new_full (src->extents_cache->len, glyph_extents_cache_free);
-      for (guint i = 0; i < src->extents_cache->len; i++)
-        g_ptr_array_add (dest->extents_cache,
-                         glyph_extents_cache_copy (g_ptr_array_index (src->extents_cache, i)));
     }
 }
 
@@ -3698,21 +3751,33 @@ _pango_layout_cache_ellipsis (PangoLayout      *layout,
   g_array_append_val (layout->ellipsis_cache, e);
 }
 
-/* Remember the items of paragraph @para (only whole items get their glyphs cached) */
+/* Remember the items and paragraph boundary of paragraph @para */
 static void
-shape_cache_store_items (PangoLayout *layout,
-                         guint        para,
-                         GList       *items)
+shape_cache_store_items (PangoLayout    *layout,
+                         guint           para,
+                         GList          *items,
+                         int             delimiter_index,
+                         int             next_para_index,
+                         int             num_chars,
+                         PangoDirection  base_dir)
 {
+  CachedParagraph *cp;
+
   if (!layout->item_cache)
-    layout->item_cache = g_ptr_array_new_with_free_func (free_item_list);
+    layout->item_cache = g_ptr_array_new_with_free_func (cached_paragraph_free);
   if (!layout->glyph_cache)
     layout->glyph_cache = g_array_new (FALSE, FALSE, sizeof (ShapeCacheEntry));
 
   if (para != layout->item_cache->len)
     return;
 
-  g_ptr_array_add (layout->item_cache, copy_item_list (items));
+  cp = g_slice_new (CachedParagraph);
+  cp->items = copy_item_list (items);
+  cp->delimiter_index = delimiter_index;
+  cp->next_para_index = next_para_index;
+  cp->num_chars = num_chars;
+  cp->base_dir = base_dir;
+  g_ptr_array_add (layout->item_cache, cp);
 
   for (GList *l = items; l; l = l->next)
     {
@@ -5937,14 +6002,12 @@ pango_layout_check_lines (PangoLayout *layout)
   start = layout->text;
 
   /* Find the first strong direction of the text */
-  if (layout->auto_dir)
+  gboolean have_base_dir = FALSE;
+  if (!layout->auto_dir)
     {
-      prev_base_dir = pango_find_base_dir (layout->text, layout->length);
-      if (prev_base_dir == PANGO_DIRECTION_NEUTRAL)
-        prev_base_dir = pango_context_get_base_dir (layout->context);
+      base_dir = pango_context_get_base_dir (layout->context);
+      have_base_dir = TRUE;
     }
-  else
-    base_dir = pango_context_get_base_dir (layout->context);
 
   /* these are only used if layout->height >= 0 */
   state.remaining_height = layout->height;
@@ -5971,31 +6034,58 @@ pango_layout_check_lines (PangoLayout *layout)
       int delim_len;
       const char *end;
       int delimiter_index, next_para_index;
+      int para_chars = -1;
+      CachedParagraph *cached_para = NULL;
 
-      if (layout->single_paragraph)
+      if (shape_cache_enabled () && !need_log_attrs &&
+          layout->item_cache && para < layout->item_cache->len)
         {
-          delimiter_index = layout->length;
-          next_para_index = layout->length;
+          cached_para = g_ptr_array_index (layout->item_cache, para);
+          delimiter_index = cached_para->delimiter_index;
+          next_para_index = cached_para->next_para_index;
+          para_chars = cached_para->num_chars;
+          base_dir = cached_para->base_dir;
+          if (layout->auto_dir)
+            {
+              prev_base_dir = base_dir;
+              have_base_dir = TRUE;
+            }
         }
       else
         {
-          pango_find_paragraph_boundary (start,
-                                         (layout->text + layout->length) - start,
-                                         &delimiter_index,
-                                         &next_para_index);
-        }
-
-      g_assert (next_para_index >= delimiter_index);
-
-      if (layout->auto_dir)
-        {
-          base_dir = pango_find_base_dir (start, delimiter_index);
-
-          /* Propagate the base direction for neutral paragraphs */
-          if (base_dir == PANGO_DIRECTION_NEUTRAL)
-            base_dir = prev_base_dir;
+          if (layout->single_paragraph)
+            {
+              delimiter_index = layout->length;
+              next_para_index = layout->length;
+            }
           else
-            prev_base_dir = base_dir;
+            {
+              pango_find_paragraph_boundary (start,
+                                             (layout->text + layout->length) - start,
+                                             &delimiter_index,
+                                             &next_para_index);
+            }
+
+          g_assert (next_para_index >= delimiter_index);
+
+          if (layout->auto_dir)
+            {
+              if (!have_base_dir)
+                {
+                  prev_base_dir = pango_find_base_dir (layout->text, layout->length);
+                  if (prev_base_dir == PANGO_DIRECTION_NEUTRAL)
+                    prev_base_dir = pango_context_get_base_dir (layout->context);
+                  have_base_dir = TRUE;
+                }
+
+              base_dir = pango_find_base_dir (start, delimiter_index);
+
+              /* Propagate the base direction for neutral paragraphs */
+              if (base_dir == PANGO_DIRECTION_NEUTRAL)
+                base_dir = prev_base_dir;
+              else
+                prev_base_dir = base_dir;
+            }
         }
 
       end = start + delimiter_index;
@@ -6011,12 +6101,10 @@ pango_layout_check_lines (PangoLayout *layout)
       g_assert (delim_len >= 0);
 
       state.attrs = itemize_attrs;
-      if (shape_cache_enabled () && !need_log_attrs &&
-          layout->item_cache && para < layout->item_cache->len)
+      if (cached_para)
         {
           /* Only the width (or another line breaking setting) changed */
-          state.items = copy_item_list (g_ptr_array_index (layout->item_cache, para));
-          layout->reflowed = TRUE;
+          state.items = copy_item_list (cached_para->items);
         }
       else
         {
@@ -6046,8 +6134,13 @@ pango_layout_check_lines (PangoLayout *layout)
                                                           layout->log_attrs,
                                                           state.items);
 
-          if (shape_cache_enabled ())
-            shape_cache_store_items (layout, para, state.items);
+          if (!done)
+            para_chars = pango_utf8_strlen (start, (end - start) + delim_len);
+
+          if (shape_cache_enabled () && layout->width >= 0)
+            shape_cache_store_items (layout, para, state.items,
+                                     delimiter_index, next_para_index,
+                                     para_chars, base_dir);
         }
       para++;
 
@@ -6093,7 +6186,7 @@ pango_layout_check_lines (PangoLayout *layout)
         done = TRUE;
 
       if (!done)
-        start_offset += pango_utf8_strlen (start, (end - start) + delim_len);
+        start_offset += (para_chars >= 0) ? para_chars : pango_utf8_strlen (start, (end - start) + delim_len);
 
       start = end + delim_len;
     }
