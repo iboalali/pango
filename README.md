@@ -43,7 +43,76 @@ In `pango/pango-layout.c` and `pango/pango-layout-private.h`:
 No public API or ABI change; a GTK built against stock Pango runs against this build
 unchanged. `PANGO_SHAPE_CACHE=0` and `PANGO_ELLIPSIZE_REUSE=0` switch the two parts off (`PANGO_SHAPE_CACHE=0` also switches off points 3 and 4).
 
+### Additional large-text optimizations (`large-text` branch)
+
+Built on top of `shape-cache`, targeting windows with hundreds to thousands of live text fields and long documents at 120 Hz (8.33 ms frame budget). Each part has its own environment variable switch (`=0` disables it):
+
+5. **Faster itemizing and $O(N)$ paragraph offsets (`PANGO_ITEMIZE_FAST=0`)** in `pango/itemize.c` and `pango/pango-layout.c`: passes the running character offset into itemization to avoid rescanning from the start of the text on every paragraph, uses binary search in `shape_cache_lookup()`, adds a pure-ASCII horizontal itemization fast path (skipping FriBidi, script, emoji, and width iterators), and uses a lock-free 128-entry ASCII array plus a mutex-protected hash table in `FontCache`.
+6. **Bounded per-fontmap shaping cache and HarfBuzz sub-font reuse (`PANGO_GLOBAL_SHAPE_CACHE=0`)** in `pango/shape.c`: shares shaped `PangoGlyphString` results across layouts belonging to the same `PangoFontMap` via a sharded 4-way set-associative LRU cache (16 shards, 4096 slots, 4 MB hard cap per font map, freed with the font map, invalidated on font map serial changes). Keys include the item text, up to 8 codepoints of pre/post shaping context, font, language, script, bidi level, gravity, flags (including hyphenation flags), show flags, and normalized OpenType features. Also caches immutable `hb_font_t` sub-fonts and `font_has_color()` per `PangoFont`.
+7. **Faster break computation (`PANGO_BREAK_FAST=0`)** in `pango/break.c`: uses a shifted 2-character lookahead in `default_break()` (halving UTF-8 decodes and `g_unichar_break_type()` lookups), a lazily populated 128-entry ASCII property table, inline ASCII decoding, and an exact fast path for consecutive ASCII letters inside Latin words.
+8. **Per-font lock-free-read glyph extents cache and cached paragraph boundaries (`PANGO_FONT_EXTENTS_CACHE=0`)** in `pango/pango-layout.c`: replaces per-layout glyph extents tables with one lock-free-read open-addressed table (64 to 1024 entries, retired on growth until font finalization) stored on each `PangoFont`, speeding up first layout and rebinds as well as width changes while eliminating per-layout extents memory. Caches paragraph boundaries and resolved base directions in `item_cache`, and skips eager `item_cache`/`glyph_cache` copies when `layout->width < 0`.
+9. **Direct layout drawing walk and clipped line skipping (`PANGO_DRAW_FAST=0`)** in `pango/pango-layout.c`, `pango/pango-renderer.c`, and `pango/pangocairo-render.c`: walks layout lines directly inside `pango_renderer_draw_layout()` without allocating a `PangoLayoutIter`, ref/unrefing every line, or scanning run widths when decorations are absent. In `_pango_cairo_do_layout()`, skips lines outside `cairo_clip_extents()` for horizontal layouts with more than 4 lines and no context matrix.
+10. **Deferred logical widths and fast 1:1 width/paragraph scans (`PANGO_LAYOUT_FAST=0`)** in `pango/pango-layout.c`, `pango/pango-glyph-item.c`, and `pango/pango-utils.c`: defers `compute_log_widths()` on the last item of a line, adds a 1:1 LTR fast path in `pango_glyph_item_get_logical_widths()`, and scans raw bytes for `\n`, `\r`, and `0xE2` in `pango_find_paragraph_boundary()`.
+
 ## Numbers
+
+### Ryzen AI 7 PRO 350 laptop, `large-text` at 120 Hz
+
+Measured on 2026-12-25 on AMD Ryzen AI 7 PRO 350 with Radeon 860M (8 cores / 16 threads), Ubuntu 26.04, GTK 4.22.4, libadwaita 1.9.1, GLib 2.88.0, HarfBuzz 12.3.2, Cairo 1.18.4, GCC 15.2.0. Release builds (`meson setup _build-large-text --buildtype=release`) of `large-text` and `shape-cache` (`adc7353c`) loaded via `LD_LIBRARY_PATH` without installing, compared against system Pango 1.57.0. Every GTK run verified `/proc/<pid>/maps` to confirm the expected `libpango-1.0.so` was mapped.
+
+#### Real GTK4 at 120 Hz (`headless.sh -s 2560x1600@120`, Vulkan renderer, 3 interleaved rounds)
+
+`expensive`, `tiles-prototype`, and `long-list` ran for 10 s per run (`SMTH_SEED=7 SMTH_BENCH=10`) with load average 0.77-3.12 (idle). The standalone 600-label + 16-`GtkEntry` + 4-`GtkTextView` window (`many-fields`, load 3.24-3.80) measured first appearance, 20 full rebinds of all widgets, 120 frames of scrolling, and 120 frames of animating a `GtkPaned` divider width. Medians (min-max across 3 rounds), wall time in ms per frame:
+
+| Benchmark | Pango | fps | p50 | p95 | p99 | max | > 8.33 ms | > 16.7 ms |
+|---|---|---|---|---|---|---|---|---|
+| `expensive` Exact (~600 labels) | 1.57 | 79.1 | 1.07 | 20.91 | 27.80 | 34.30 | 281 (281-281) | 225 (221-241) |
+| `expensive` Exact (~600 labels) | `shape-cache` | 118.5 | 1.24 | 8.89 | 10.66 | 13.63 | 84 (64-89) | 0 |
+| `expensive` Exact (~600 labels) | `large-text` | **119.4** | **1.17** | **7.99** | **10.02** | 14.07 | **42 (39-51)** | **0** |
+| `tiles-prototype` Exact (34 cards) | 1.57 | 119.1 | 1.31 | 3.21 | 3.98 | 6.76 | 0 | 0 |
+| `tiles-prototype` Exact (34 cards) | `shape-cache` | 119.1 | 1.11 | 2.40 | 3.05 | 4.00 | 0 | 0 |
+| `tiles-prototype` Exact (34 cards) | `large-text` | 119.1 | **1.06** | **2.39** | **2.85** | 4.62 | **0** | **0** |
+| `long-list` list (5000 items) | 1.57 | 116.8 | 0.89 | 2.61 | 11.07 | 27.31 | 31 (30-33) | 5 (4-6) |
+| `long-list` list (5000 items) | `shape-cache` | 116.7 | 1.02 | 2.24 | 12.01 | 24.38 | 32 (28-32) | 5 (3-6) |
+| `long-list` list (5000 items) | `large-text` | 116.9 | 1.03 | 2.32 | **10.95** | 25.05 | **28 (27-32)** | 5 (4-5) |
+| `long-list` grid (5000 items) | 1.57 | 106.0 | 1.75 | 7.25 | 37.57 | 74.46 | 35 (35-36) | 30 (28-31) |
+| `long-list` grid (5000 items) | `shape-cache` | 107.9 | 1.67 | 6.36 | 33.04 | 62.72 | 32 (31-33) | 29 (28-30) |
+| `long-list` grid (5000 items) | `large-text` | **108.1** | 1.77 | **5.89** | **31.45** | **59.97** | 33 (29-41) | 29 (28-31) |
+| `many-fields` appear (first frame) | 1.57 | - | 0.54 | 2.35 | 2.35 | 181.91 | 1 | 1 |
+| `many-fields` appear (first frame) | `shape-cache` | - | 0.33 | 2.80 | 2.80 | 130.43 | 1 | 1 |
+| `many-fields` appear (first frame) | `large-text` | - | 0.37 | **1.75** | **1.75** | **70.44** | 1 | 1 |
+| `many-fields` rebind (20x all 620 widgets) | 1.57 | - | 2.32 | 169.57 | 170.38 | 171.93 | 20 | 20 |
+| `many-fields` rebind (20x all 620 widgets) | `shape-cache` | - | 1.79 | 118.39 | 120.94 | 121.82 | 20 | 20 |
+| `many-fields` rebind (20x all 620 widgets) | `large-text` | - | **1.16** | **56.09** | **56.68** | **60.09** | 20 | 20 |
+| `many-fields` width resize (120 frames) | 1.57 | - | 20.15 | 29.88 | 32.10 | 34.36 | 119 (119-119) | 115 (115-115) |
+| `many-fields` width resize (120 frames) | `shape-cache` | - | 9.46 | 12.02 | 12.88 | 15.53 | 109 (102-112) | 0 |
+| `many-fields` width resize (120 frames) | `large-text` | - | **7.02** | **10.50** | **11.25** | **13.36** | **19 (14-23)** | **0** |
+
+Settled frames of `many-fields` (1500x1000, 6,000,000 RGBA bytes, overlay scrolling disabled) and all five non-3D settled layouts of `tiles-prototype` (Grid, List, Masonry, Featured, Flow, excluding the bottom 40 px live FPS bar) are byte-for-byte identical across Pango 1.57, `shape-cache`, and `large-text`.
+
+#### Many live `PangoLayout`s and long documents (C benchmarks, load 2.91)
+
+Clean idle round comparing 100 to 2000 simultaneous live `PangoLayout`s (50% short labels, 25% ellipsized titles, 25% wrapped 100-500 char paragraphs, half with markup, mixed fonts/sizes/weights), `pango_breakdown`, and single long documents up to 100k chars:
+
+| Workload | Pango 1.57 | `shape-cache` | `large-text` |
+|---|---|---|---|
+| `pango_breakdown`: wrapped relayout (µs) | 41.0 | 3.8 | **3.5** |
+| `pango_breakdown`: ellipsized 2L relayout (µs) | 33.3 | 4.0 | **3.8** |
+| `pango_breakdown`: single-line no width (µs) | 15.5 | 15.1 | **2.2** |
+| `pango_breakdown`: `GtkLabel` wrapped new width (µs) | 79.5 | 7.9 | **7.1** |
+| 500 live layouts (distinct): first layout / rebind (ms) | 13.05 / 14.17 | 10.27 / 9.97 | **5.48 / 5.88** |
+| 500 live layouts (repeat): first layout / rebind (ms) | 12.53 / 13.17 | 8.86 / 9.68 | **4.59 / 5.00** |
+| 2000 live layouts (distinct): first layout / rebind (ms) | 51.57 / 52.58 | 37.59 / 39.18 | **25.02 / 28.65** |
+| 2000 live layouts (repeat): first layout / rebind (ms) | 49.44 / 52.78 | 40.81 / 40.45 | **18.44 / 20.94** |
+| 2000 live layouts (distinct): width change / draw walk (ms) | 43.55 / 2.29 | 9.80 / 3.05 | **8.49 / 1.42** |
+| 500 distinct short labels: first layout (ms) | 7.49 | 5.31 | **1.87** (3.7 µs/label) |
+| 200 repeating `set_text` rebinds (ms) | 2.62 | 1.86 | **0.62** (3.1 µs/rebind) |
+| `latin_100k` (100k chars): first layout / 1-char edit (ms) | 55.46 / 59.04 | 52.21 / 47.55 | **6.76 / 6.88** |
+| `code_100k` (100k syntax-highlighted): first layout (ms) | 365.53 | 217.99 | **26.90** |
+| `code_100k` (2299 lines): Cairo clipped 480 px viewport (µs) | 6567.2 | 4644.4 | **463.5** |
+| `GtkLabel` measure `latin_150` / `latin_1k` (µs) | 694.5 / 4496.3 | 379.6 / 2934.0 | **174.1 / 1425.8** |
+
+Heap delta (`mallinfo2`) at 2000 live layouts after reflow: Pango 1.57 uses 9.25 MB, `shape-cache` uses 20.79 MB (repeat) / 21.31 MB (distinct), and `large-text` uses 18.18 MB (repeat, -2.61 MB vs `shape-cache`) / 24.83 MB (distinct, including ~3.1 MB of the shared 4 MB-capped per-fontmap shaping cache).
 
 ### Ryzen AI 7 PRO 350 laptop, `shape-cache-3` at 120 Hz
 
@@ -166,6 +235,7 @@ On the GPU and on half a core every build holds 59-60 fps; on a quarter core the
   fail on builds with one table for all fonts or a table that doesn't check the glyph;
   the test also on wrong ink offsets, a wrong logical height and a wrong fallback when a
   table is full. AddressSanitizer: clean.
+- Large-text caches (`large-text` branch): `tests/test-large-text-caches.c` compares layouts across scripts (Latin, German umlauts, Arabic/Hebrew RTL, Devanagari, CJK, emoji, syntax-highlighted code, markup, tabs, soft hyphens, vertical text, font-option/DPI/fontmap invalidation) byte for byte against a child process with all caches disabled (`PANGO_SHAPE_CACHE=0 PANGO_ELLIPSIZE_REUSE=0 PANGO_ITEMIZE_FAST=0 PANGO_GLOBAL_SHAPE_CACHE=0 PANGO_BREAK_FAST=0 PANGO_FONT_EXTENTS_CACHE=0 PANGO_DRAW_FAST=0 PANGO_LAYOUT_FAST=0`), runs a 4-thread concurrent sweep, and checks Cairo clipped rendering SHA-256 parity. `pango_cache_check`: 9120 of 9120 match. Dynamic symbol exports (`nm -D --defined-only`) for `libpango-1.0.so` and `libpangocairo-1.0.so` are identical to `shape-cache`. AddressSanitizer on `test-large-text-caches`, `test-extents-cache`, `test-break`, `test-layout`, `test-layout2`, and `test-pangocairo-threads`: clean.
 
 ## Using it
 
