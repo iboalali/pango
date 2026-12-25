@@ -1175,6 +1175,21 @@ _pango_shape_get_extents (gint              n_chars,
  * and @next_paragraph_start are filled with the length of @text
  * (an index one off the end).
  */
+static gboolean
+para_boundary_fast_enabled (void)
+{
+  static gint enabled = -1;
+  gint val = g_atomic_int_get (&enabled);
+
+  if (G_UNLIKELY (val < 0))
+    {
+      val = g_strcmp0 (g_getenv ("PANGO_LAYOUT_FAST"), "0") != 0 ? 1 : 0;
+      g_atomic_int_set (&enabled, val);
+    }
+
+  return val != 0;
+}
+
 void
 pango_find_paragraph_boundary (const char *text,
                                int         length,
@@ -1211,6 +1226,47 @@ pango_find_paragraph_boundary (const char *text,
 
   if (length == 0)
     return;
+
+  if (para_boundary_fast_enabled ())
+    {
+      while (p < end)
+        {
+          unsigned char c = (unsigned char) *p;
+          if (G_LIKELY (c != '\n' && c != '\r' && c != 0xE2))
+            {
+              p++;
+              continue;
+            }
+          if (c == '\n')
+            {
+              delimiter = p;
+              start = p + 1;
+              break;
+            }
+          if (c == '\r')
+            {
+              delimiter = p;
+              if (p + 1 < end && p[1] == '\n')
+                start = p + 2;
+              else
+                start = p + 1;
+              break;
+            }
+          if (p + 3 <= end && (unsigned char) p[1] == 0x80 && (unsigned char) p[2] == 0xA9)
+            {
+              delimiter = p;
+              start = p + 3;
+              break;
+            }
+          p++;
+        }
+
+      if (delimiter && paragraph_delimiter_index)
+        *paragraph_delimiter_index = delimiter - text;
+      if (start && next_paragraph_start)
+        *next_paragraph_start = start - text;
+      return;
+    }
 
   prev_sep = 0;
   while (p < end)

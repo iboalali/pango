@@ -832,6 +832,21 @@ pango_glyph_item_letter_space (PangoGlyphItem *glyph_item,
  *
  * Since: 1.26
  */
+static gboolean
+glyph_item_fast_enabled (void)
+{
+  static gint enabled = -1;
+  gint val = g_atomic_int_get (&enabled);
+
+  if (G_UNLIKELY (val < 0))
+    {
+      val = g_strcmp0 (g_getenv ("PANGO_LAYOUT_FAST"), "0") != 0 ? 1 : 0;
+      g_atomic_int_set (&enabled, val);
+    }
+
+  return val != 0;
+}
+
 void
 pango_glyph_item_get_logical_widths (PangoGlyphItem *glyph_item,
 				     const char     *text,
@@ -842,6 +857,29 @@ pango_glyph_item_get_logical_widths (PangoGlyphItem *glyph_item,
   int dir;
 
   dir = glyph_item->item->analysis.level % 2 == 0 ? +1 : -1;
+
+  /* Fast path for 1:1 LTR ASCII/single-byte items with no ligatures or
+   * multi-glyph clusters. */
+  if (G_LIKELY (dir > 0 &&
+                glyph_item_fast_enabled () &&
+                glyph_item->item->length == glyph_item->item->num_chars &&
+                glyph_item->glyphs->num_glyphs == glyph_item->item->num_chars))
+    {
+      int n = glyph_item->item->num_chars;
+      const int *clusters = glyph_item->glyphs->log_clusters;
+      const PangoGlyphInfo *ginfo = glyph_item->glyphs->glyphs;
+      int i;
+
+      for (i = 0; i < n; i++)
+        {
+          if (G_UNLIKELY (clusters[i] != i))
+            break;
+          logical_widths[i] = ginfo[i].geometry.width;
+        }
+      if (G_LIKELY (i == n))
+        return;
+    }
+
   for (has_cluster = pango_glyph_item_iter_init_start (&iter, glyph_item, text);
        has_cluster;
        has_cluster = pango_glyph_item_iter_next_cluster (&iter))

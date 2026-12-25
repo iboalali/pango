@@ -414,6 +414,7 @@ test_differential (void)
   envp = g_environ_setenv (envp, "PANGO_GLOBAL_SHAPE_CACHE", "0", TRUE);
   envp = g_environ_setenv (envp, "PANGO_FONT_EXTENTS_CACHE", "0", TRUE);
   envp = g_environ_setenv (envp, "PANGO_DRAW_FAST", "0", TRUE);
+  envp = g_environ_setenv (envp, "PANGO_LAYOUT_FAST", "0", TRUE);
 
   g_assert_true (g_spawn_sync (NULL, (char **) child_argv, envp, 0, NULL, NULL,
                                &child_out, &child_err, &status, &error));

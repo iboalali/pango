@@ -3275,6 +3275,21 @@ typedef struct
 } EllipsisCacheEntry;
 
 static gboolean
+layout_fast_enabled (void)
+{
+  static gint enabled = -1;
+  gint val = g_atomic_int_get (&enabled);
+
+  if (G_UNLIKELY (val < 0))
+    {
+      val = g_strcmp0 (g_getenv ("PANGO_LAYOUT_FAST"), "0") != 0 ? 1 : 0;
+      g_atomic_int_set (&enabled, val);
+    }
+
+  return val != 0;
+}
+
+static gboolean
 shape_cache_enabled (void)
 {
   static int enabled = -1;
@@ -5201,16 +5216,24 @@ process_item (PangoLayout     *layout,
   if (!no_break_at_end &&
       can_break_at (layout, state->start_offset + item->num_chars, wrap))
     {
-      if (processing_new_item)
-        {
-          compute_log_widths (layout, state);
-          processing_new_item = FALSE;
-        }
-
       if (!is_last_item)
-        extra_width = find_break_extra_width (layout, state, item->num_chars);
+        {
+          if (processing_new_item)
+            {
+              compute_log_widths (layout, state);
+              processing_new_item = FALSE;
+            }
+          extra_width = find_break_extra_width (layout, state, item->num_chars);
+        }
       else
-        extra_width = 0;
+        {
+          if (!layout_fast_enabled () && processing_new_item)
+            {
+              compute_log_widths (layout, state);
+              processing_new_item = FALSE;
+            }
+          extra_width = 0;
+        }
     }
   else
     extra_width = 0;
