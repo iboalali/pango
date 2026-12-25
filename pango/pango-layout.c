@@ -3730,6 +3730,29 @@ shape_cache_lookup (PangoLayout *layout,
       (item->analysis.flags & PANGO_ANALYSIS_FLAG_NEED_HYPHEN))
     return NULL;
 
+  if (_pango_itemize_fast_enabled ())
+    {
+      ShapeCacheEntry *entries = (ShapeCacheEntry *) layout->glyph_cache->data;
+      guint lo = 0;
+      guint hi = layout->glyph_cache->len;
+
+      while (lo < hi)
+        {
+          guint mid = lo + (hi - lo) / 2;
+          if (entries[mid].offset < item->offset)
+            lo = mid + 1;
+          else
+            hi = mid;
+        }
+
+      if (lo < layout->glyph_cache->len &&
+          entries[lo].offset == item->offset &&
+          entries[lo].length == item->length)
+        return &entries[lo];
+
+      return NULL;
+    }
+
   for (guint i = 0; i < layout->glyph_cache->len; i++)
     {
       ShapeCacheEntry *e = &g_array_index (layout->glyph_cache, ShapeCacheEntry, i);
@@ -5997,14 +6020,15 @@ pango_layout_check_lines (PangoLayout *layout)
         }
       else
         {
-          state.items = pango_itemize_with_font (layout->context,
-                                                 base_dir,
-                                                 layout->text,
-                                                 start - layout->text,
-                                                 end - start,
-                                                 itemize_attrs,
-                                                 itemize_attrs ? &iter : NULL,
-                                                 NULL);
+          state.items = pango_itemize_with_font_and_offset (layout->context,
+                                                            base_dir,
+                                                            layout->text,
+                                                            start - layout->text,
+                                                            end - start,
+                                                            start_offset,
+                                                            itemize_attrs,
+                                                            itemize_attrs ? &iter : NULL,
+                                                            NULL);
 
           apply_attributes_to_items (state.items, shape_attrs);
 

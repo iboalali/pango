@@ -39,12 +39,32 @@
 
 /* {{{ Font cache */
 
+gboolean
+_pango_itemize_fast_enabled (void)
+{
+  static gint enabled = -1;
+  gint val = g_atomic_int_get (&enabled);
+
+  if (G_UNLIKELY (val < 0))
+    {
+      val = g_strcmp0 (g_getenv ("PANGO_ITEMIZE_FAST"), "0") != 0 ? 1 : 0;
+      g_atomic_int_set (&enabled, val);
+    }
+
+  return val != 0;
+}
+
 /*
- * We cache the results of character,fontset => font in a hash table
+ * We cache the results of character,fontset => font in a hash table,
+ * with a lock-free direct array for ASCII codepoints.
  */
 
 typedef struct {
+  GMutex lock;
   GHashTable *hash;
+  PangoFont *ascii_font[128];
+  int ascii_pos[128];
+  gint ascii_valid[128];
 } FontCache;
 
 typedef struct {
@@ -55,7 +75,13 @@ typedef struct {
 static void
 font_cache_destroy (FontCache *cache)
 {
+  for (int i = 0; i < 128; i++)
+    {
+      if (cache->ascii_font[i])
+        g_object_unref (cache->ascii_font[i]);
+    }
   g_hash_table_destroy (cache->hash);
+  g_mutex_clear (&cache->lock);
   g_slice_free (FontCache, cache);
 }
 
@@ -80,7 +106,8 @@ retry:
   cache = g_object_get_qdata (G_OBJECT (fontset), cache_quark);
   if (G_UNLIKELY (!cache))
     {
-      cache = g_slice_new (FontCache);
+      cache = g_slice_new0 (FontCache);
+      g_mutex_init (&cache->lock);
       cache->hash = g_hash_table_new_full (g_direct_hash, NULL,
                                            NULL, (GDestroyNotify)font_element_destroy);
       if (!g_object_replace_qdata (G_OBJECT (fontset), cache_quark, NULL,
@@ -95,7 +122,7 @@ retry:
   return cache;
 }
 
-static gboolean
+static inline gboolean
 font_cache_get (FontCache   *cache,
                 gunichar     wc,
                 PangoFont  **font,
@@ -103,15 +130,28 @@ font_cache_get (FontCache   *cache,
 {
   FontElement *element;
 
+  if (_pango_itemize_fast_enabled () && wc < 128)
+    {
+      if (G_LIKELY (g_atomic_int_get (&cache->ascii_valid[wc])))
+        {
+          *font = cache->ascii_font[wc];
+          *position = cache->ascii_pos[wc];
+          return TRUE;
+        }
+      return FALSE;
+    }
+
+  g_mutex_lock (&cache->lock);
   element = g_hash_table_lookup (cache->hash, GUINT_TO_POINTER (wc));
   if (element)
     {
       *font = element->font;
       *position = element->position;
+      g_mutex_unlock (&cache->lock);
       return TRUE;
     }
-  else
-    return FALSE;
+  g_mutex_unlock (&cache->lock);
+  return FALSE;
 }
 
 static void
@@ -120,11 +160,26 @@ font_cache_insert (FontCache *cache,
                    PangoFont *font,
                    int        position)
 {
+  if (_pango_itemize_fast_enabled () && wc < 128)
+    {
+      g_mutex_lock (&cache->lock);
+      if (!g_atomic_int_get (&cache->ascii_valid[wc]))
+        {
+          cache->ascii_font[wc] = font ? g_object_ref (font) : NULL;
+          cache->ascii_pos[wc] = position;
+          g_atomic_int_set (&cache->ascii_valid[wc], 1);
+        }
+      g_mutex_unlock (&cache->lock);
+      return;
+    }
+
+  g_mutex_lock (&cache->lock);
   FontElement *element = g_slice_new (FontElement);
   element->font = font ? g_object_ref (font) : NULL;
   element->position = position;
 
   g_hash_table_insert (cache->hash, GUINT_TO_POINTER (wc), element);
+  g_mutex_unlock (&cache->lock);
 }
 
 /* }}} */
@@ -334,6 +389,7 @@ struct _ItemizeState
 
   const char *first_space; /* first of a sequence of spaces we've seen */
   int font_position; /* position of the current font in the fontset */
+  gboolean is_ascii;
 };
 
 static void
@@ -457,8 +513,29 @@ itemize_state_init (ItemizeState               *state,
                     const guint8               *embedding_levels)
 {
   unsigned int n_chars;
+  gboolean fast = _pango_itemize_fast_enabled ();
+  gboolean is_ascii = FALSE;
+  gboolean has_latin = FALSE;
 
-  n_chars = g_utf8_strlen (text + start_index, length);
+  if (fast)
+    {
+      const unsigned char *s = (const unsigned char *) (text + start_index);
+      is_ascii = TRUE;
+      for (int i = 0; i < length; i++)
+        {
+          unsigned char c = s[i];
+          if (c == 0 || c >= 0x80)
+            {
+              is_ascii = FALSE;
+              break;
+            }
+          if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+            has_latin = TRUE;
+        }
+    }
+
+  state->is_ascii = is_ascii;
+  n_chars = is_ascii ? (unsigned int) length : g_utf8_strlen (text + start_index, length);
 
   state->context = context;
   state->text = text;
@@ -474,22 +551,36 @@ itemize_state_init (ItemizeState               *state,
   /* First, apply the bidirectional algorithm to break
    * the text into directional runs.
    */
-  state->embedding_levels_owned = embedding_levels == NULL;
-  if (embedding_levels != NULL)
-    state->embedding_levels = (guint8 *)embedding_levels;
+  if (is_ascii && embedding_levels == NULL &&
+      (base_dir == PANGO_DIRECTION_LTR ||
+       base_dir == PANGO_DIRECTION_WEAK_LTR ||
+       base_dir == PANGO_DIRECTION_NEUTRAL))
+    {
+      state->embedding_levels_owned = FALSE;
+      state->embedding_levels = NULL;
+      state->embedding = 0;
+      state->embedding_end_offset = n_chars;
+      state->embedding_end = state->end;
+    }
   else
     {
-      if (n_chars < 64)
-        state->embedding_levels = state->embedding_levels_;
+      state->embedding_levels_owned = embedding_levels == NULL;
+      if (embedding_levels != NULL)
+        state->embedding_levels = (guint8 *)embedding_levels;
       else
-        state->embedding_levels = g_new (guint8, n_chars);
-      pango_log2vis_fill_embedding_levels (text + start_index, length, n_chars,
-                                           state->embedding_levels, &base_dir);
-    }
+        {
+          if (n_chars < 64)
+            state->embedding_levels = state->embedding_levels_;
+          else
+            state->embedding_levels = g_new (guint8, n_chars);
+          pango_log2vis_fill_embedding_levels (text + start_index, length, n_chars,
+                                               state->embedding_levels, &base_dir);
+        }
 
-  state->embedding_end_offset = 0;
-  state->embedding_end = text + start_index;
-  update_embedding_end (state);
+      state->embedding_end_offset = 0;
+      state->embedding_end = text + start_index;
+      update_embedding_end (state);
+    }
 
   state->gravity = PANGO_GRAVITY_AUTO;
   state->centered_baseline = PANGO_GRAVITY_IS_VERTICAL (state->context->resolved_gravity);
@@ -539,12 +630,56 @@ itemize_state_init (ItemizeState               *state,
 
   /* Initialize the script iterator
    */
-  _pango_script_iter_init (&state->script_iter, text + start_index, length);
-  pango_script_iter_get_range (&state->script_iter, NULL,
-                               &state->script_end, &state->script);
+  if (is_ascii)
+    {
+      state->script_end = state->end;
+      state->script = has_latin ? PANGO_SCRIPT_LATIN : PANGO_SCRIPT_COMMON;
+    }
+  else
+    {
+      _pango_script_iter_init (&state->script_iter, text + start_index, length);
+      pango_script_iter_get_range (&state->script_iter, NULL,
+                                   &state->script_end, &state->script);
+    }
 
-  width_iter_init (&state->width_iter, text + start_index, length);
-  _pango_emoji_iter_init (&state->emoji_iter, text + start_index, length, n_chars);
+  if (fast && !PANGO_GRAVITY_IS_VERTICAL (state->context->resolved_gravity))
+    {
+      state->width_iter.text_start = text + start_index;
+      state->width_iter.text_end = state->end;
+      state->width_iter.start = text + start_index;
+      state->width_iter.end = state->end;
+      state->width_iter.upright = is_ascii ? FALSE : width_iter_is_upright (g_utf8_get_char (text + start_index));
+    }
+  else if (is_ascii)
+    {
+      /* No ASCII codepoint is upright in VerticalOrientation */
+      state->width_iter.text_start = text + start_index;
+      state->width_iter.text_end = state->end;
+      state->width_iter.start = text + start_index;
+      state->width_iter.end = state->end;
+      state->width_iter.upright = FALSE;
+    }
+  else
+    {
+      width_iter_init (&state->width_iter, text + start_index, length);
+    }
+
+  if (is_ascii)
+    {
+      state->emoji_iter.text_start = text + start_index;
+      state->emoji_iter.text_end = state->end;
+      state->emoji_iter.start = text + start_index;
+      state->emoji_iter.end = state->end;
+      state->emoji_iter.is_emoji = FALSE;
+      state->emoji_iter.has_vs = FALSE;
+      state->emoji_iter.types = NULL;
+      state->emoji_iter.n_chars = 0;
+      state->emoji_iter.cursor = 0;
+    }
+  else
+    {
+      _pango_emoji_iter_init (&state->emoji_iter, text + start_index, length, n_chars);
+    }
 
   if (!PANGO_GRAVITY_IS_VERTICAL (state->context->resolved_gravity))
     state->width_iter.end = state->end;
@@ -976,9 +1111,12 @@ itemize_state_update_for_new_run (ItemizeState *state)
  * the font that is used before and after the space. This is handled
  * in itemize_state_add_character().
  */
-static gboolean
+static inline gboolean
 consider_as_space (gunichar wc)
 {
+  if (G_LIKELY (wc < 0x80))
+    return wc <= 0x20 || wc == 0x7f;
+
   GUnicodeType type = g_unichar_type (wc);
   return type == G_UNICODE_CONTROL ||
          (type == G_UNICODE_FORMAT && !((wc >= 0x600 && wc <= 0x06ff) || wc == 0x70f || wc == 0x8e2)) ||
@@ -1006,33 +1144,65 @@ itemize_state_process_run (ItemizeState *state)
   /* We should never get an empty run */
   g_assert (state->run_end != state->run_start);
 
-  for (p = state->run_start;
-       p < state->run_end;
-       p = g_utf8_next_char (p))
+  if (G_LIKELY (state->is_ascii))
     {
-      gunichar wc = g_utf8_get_char (p);
-      gboolean is_forced_break = (wc == '\t' || wc == LINE_SEPARATOR);
-      PangoFont *font;
-      int font_position;
-
-      if (consider_as_space (wc))
+      for (p = state->run_start; p < state->run_end; p++)
         {
-          font = NULL;
-          font_position = 0xffff;
-          is_space = TRUE;
+          gunichar wc = (unsigned char) *p;
+          gboolean is_forced_break = (wc == '\t');
+          PangoFont *font;
+          int font_position;
+
+          if (wc <= 0x20 || wc == 0x7f)
+            {
+              font = NULL;
+              font_position = 0xffff;
+              is_space = TRUE;
+            }
+          else
+            {
+              get_font (state, wc, &font, &font_position);
+              is_space = FALSE;
+            }
+
+          itemize_state_add_character (state, font, font_position,
+                                       is_forced_break || last_was_forced_break,
+                                       p,
+                                       is_space);
+
+          last_was_forced_break = is_forced_break;
         }
-      else
+    }
+  else
+    {
+      for (p = state->run_start;
+           p < state->run_end;
+           p = g_utf8_next_char (p))
         {
-          get_font (state, wc, &font, &font_position);
-          is_space = FALSE;
+          gunichar wc = g_utf8_get_char (p);
+          gboolean is_forced_break = (wc == '\t' || wc == LINE_SEPARATOR);
+          PangoFont *font;
+          int font_position;
+
+          if (consider_as_space (wc))
+            {
+              font = NULL;
+              font_position = 0xffff;
+              is_space = TRUE;
+            }
+          else
+            {
+              get_font (state, wc, &font, &font_position);
+              is_space = FALSE;
+            }
+
+          itemize_state_add_character (state, font, font_position,
+                                       is_forced_break || last_was_forced_break,
+                                       p,
+                                       is_space);
+
+          last_was_forced_break = is_forced_break;
         }
-
-      itemize_state_add_character (state, font, font_position,
-                                   is_forced_break || last_was_forced_break,
-                                   p,
-                                   is_space);
-
-      last_was_forced_break = is_forced_break;
     }
 
   /* Finish the final item from the current segment */
@@ -1593,14 +1763,15 @@ post_process_items (PangoContext *context,
  * computing the log attrs.
  */
 GList *
-pango_itemize_with_font (PangoContext               *context,
-                         PangoDirection              base_dir,
-                         const char                 *text,
-                         int                         start_index,
-                         int                         length,
-                         PangoAttrList              *attrs,
-                         PangoAttrIterator          *cached_iter,
-                         const PangoFontDescription *desc)
+pango_itemize_with_font_and_offset (PangoContext               *context,
+                                    PangoDirection              base_dir,
+                                    const char                 *text,
+                                    int                         start_index,
+                                    int                         length,
+                                    int                         start_char_offset,
+                                    PangoAttrList              *attrs,
+                                    PangoAttrIterator          *cached_iter,
+                                    const PangoFontDescription *desc)
 {
   ItemizeState state;
   int initial_offset;
@@ -1619,9 +1790,27 @@ pango_itemize_with_font (PangoContext               *context,
 
   itemize_state_finish (&state);
 
-  initial_offset = g_utf8_strlen (text, start_index);
+  if (start_char_offset >= 0 && _pango_itemize_fast_enabled ())
+    initial_offset = start_char_offset;
+  else
+    initial_offset = g_utf8_strlen (text, start_index);
 
   return reorder_items (context, state.result, initial_offset);
+}
+
+GList *
+pango_itemize_with_font (PangoContext               *context,
+                         PangoDirection              base_dir,
+                         const char                 *text,
+                         int                         start_index,
+                         int                         length,
+                         PangoAttrList              *attrs,
+                         PangoAttrIterator          *cached_iter,
+                         const PangoFontDescription *desc)
+{
+  return pango_itemize_with_font_and_offset (context, base_dir,
+                                             text, start_index, length, -1,
+                                             attrs, cached_iter, desc);
 }
 
 /* Apply post-processing steps that may require log attrs.

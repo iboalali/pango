@@ -105,6 +105,18 @@ GList *            pango_itemize_with_font            (PangoContext             
                                                        PangoAttrIterator          *cached_iter,
                                                        const PangoFontDescription *desc);
 
+GList *            pango_itemize_with_font_and_offset (PangoContext               *context,
+                                                       PangoDirection              base_dir,
+                                                       const char                 *text,
+                                                       int                         start_index,
+                                                       int                         length,
+                                                       int                         start_char_offset,
+                                                       PangoAttrList              *attrs,
+                                                       PangoAttrIterator          *cached_iter,
+                                                       const PangoFontDescription *desc);
+
+gboolean           _pango_itemize_fast_enabled        (void);
+
 GList *            pango_itemize_post_process_items   (PangoContext               *context,
                                                        const char                 *text,
                                                        PangoLogAttr               *log_attrs,
