@@ -3300,14 +3300,14 @@ shape_cache_enabled (void)
   return enabled;
 }
 
-/* Per-font glyph extents cache: direct lock-free array for glyph < 256,
- * bounded mutex-protected open-addressed table (up to 1024 entries) for
- * higher glyph IDs. Stored on the PangoFont via qdata so every layout
- * (including first layout) shares one table per font with zero per-layout
- * memory overhead. PANGO_FONT_EXTENTS_CACHE=0 disables it.
+/* Per-font glyph extents cache: lock-free-read open-addressed table
+ * (64 up to 1024 entries) stored on each PangoFont via qdata. Readers
+ * never lock; misses serialize insertion under a mutex and retire old
+ * tables on growth until the font is finalized. Every layout (including
+ * first layout) shares one table per font with zero per-layout memory
+ * overhead. PANGO_FONT_EXTENTS_CACHE=0 disables it.
  */
-#define GLYPH_EXTENTS_FREE PANGO_GLYPH_INVALID_INPUT /* has the unknown flag: never a key */
-#define GLYPH_EXTENTS_DIRECT_SIZE 256
+#define GLYPH_EXTENTS_FREE ((gint) PANGO_GLYPH_INVALID_INPUT) /* has the unknown flag: never a key */
 #define GLYPH_EXTENTS_MIN_SIZE 64
 #define GLYPH_EXTENTS_MAX_SIZE 1024
 
@@ -3328,72 +3328,68 @@ font_extents_cache_enabled (void)
 
 typedef struct
 {
-  PangoGlyph glyph;
+  gint glyph;                   /* atomic; GLYPH_EXTENTS_FREE when empty */
   PangoRectangle ink;
   int logical_y;
   int logical_height;
 } GlyphExtentsEntry;
 
+typedef struct _FontGlyphExtentsTable FontGlyphExtentsTable;
+struct _FontGlyphExtentsTable
+{
+  guint size;                   /* power of two */
+  FontGlyphExtentsTable *retired_next;
+  GlyphExtentsEntry entries[];
+};
+
 typedef struct
 {
   GMutex lock;
-  GlyphExtentsEntry direct[GLYPH_EXTENTS_DIRECT_SIZE];
-  gint direct_valid[GLYPH_EXTENTS_DIRECT_SIZE];
-  guint size;                   /* power of two, 0 until first glyph >= 256 */
+  FontGlyphExtentsTable *table; /* published atomically; readers never lock */
   guint used;
-  GlyphExtentsEntry *entries;
 } FontGlyphExtentsCache;
 
 static void
 font_glyph_extents_cache_free (gpointer data)
 {
   FontGlyphExtentsCache *cache = data;
+  FontGlyphExtentsTable *t = cache->table;
 
-  g_free (cache->entries);
+  while (t)
+    {
+      FontGlyphExtentsTable *next = t->retired_next;
+      g_free (t);
+      t = next;
+    }
+
   g_mutex_clear (&cache->lock);
   g_free (cache);
 }
 
-static void
-font_glyph_extents_cache_alloc_locked (FontGlyphExtentsCache *cache,
-                                       guint                  size)
+static FontGlyphExtentsTable *
+font_glyph_extents_table_new (guint size)
 {
-  cache->size = size;
-  cache->used = 0;
-  cache->entries = g_new (GlyphExtentsEntry, size);
+  FontGlyphExtentsTable *t = g_malloc (sizeof (FontGlyphExtentsTable) +
+                                       sizeof (GlyphExtentsEntry) * size);
+  t->size = size;
+  t->retired_next = NULL;
   for (guint i = 0; i < size; i++)
-    cache->entries[i].glyph = GLYPH_EXTENTS_FREE;
+    t->entries[i].glyph = GLYPH_EXTENTS_FREE;
+  return t;
 }
 
 static inline guint
-font_glyph_extents_slot_locked (const FontGlyphExtentsCache *cache,
-                                PangoGlyph                   glyph)
+font_glyph_extents_slot_locked (const FontGlyphExtentsTable *t,
+                                gint                         glyph)
 {
-  guint mask = cache->size - 1;
-  guint i = glyph & mask;
+  guint mask = t->size - 1;
+  guint i = ((guint) glyph) & mask;
 
-  while (cache->entries[i].glyph != GLYPH_EXTENTS_FREE &&
-         cache->entries[i].glyph != glyph)
+  while (t->entries[i].glyph != GLYPH_EXTENTS_FREE &&
+         t->entries[i].glyph != glyph)
     i = (i + 1) & mask;
 
   return i;
-}
-
-static void
-font_glyph_extents_cache_grow_locked (FontGlyphExtentsCache *cache)
-{
-  GlyphExtentsEntry *old = cache->entries;
-  guint old_size = cache->size;
-
-  font_glyph_extents_cache_alloc_locked (cache, old_size * 2);
-  for (guint i = 0; i < old_size; i++)
-    if (old[i].glyph != GLYPH_EXTENTS_FREE)
-      {
-        cache->entries[font_glyph_extents_slot_locked (cache, old[i].glyph)] = old[i];
-        cache->used++;
-      }
-
-  g_free (old);
 }
 
 static FontGlyphExtentsCache *
@@ -3422,84 +3418,67 @@ retry:
   return cache;
 }
 
-static inline const GlyphExtentsEntry *
-font_glyph_extents_lookup (FontGlyphExtentsCache *cache,
-                           PangoFont             *font,
-                           PangoGlyph             glyph,
-                           GlyphExtentsEntry     *scratch)
+static const GlyphExtentsEntry *
+font_glyph_extents_lookup_slow (FontGlyphExtentsCache  *cache,
+                                PangoFont              *font,
+                                PangoGlyph              glyph,
+                                GlyphExtentsEntry      *scratch,
+                                FontGlyphExtentsTable **table_io)
 {
   PangoRectangle logical;
-
-  if (G_LIKELY (glyph < GLYPH_EXTENTS_DIRECT_SIZE))
-    {
-      if (G_LIKELY (g_atomic_int_get (&cache->direct_valid[glyph])))
-        return &cache->direct[glyph];
-
-      pango_font_get_glyph_extents (font, glyph, &scratch->ink, &logical);
-      scratch->glyph = glyph;
-      scratch->logical_y = logical.y;
-      scratch->logical_height = logical.height;
-
-      g_mutex_lock (&cache->lock);
-      if (!g_atomic_int_get (&cache->direct_valid[glyph]))
-        {
-          cache->direct[glyph] = *scratch;
-          g_atomic_int_set (&cache->direct_valid[glyph], 1);
-        }
-      g_mutex_unlock (&cache->lock);
-      return &cache->direct[glyph];
-    }
-
-  if (G_UNLIKELY (glyph & PANGO_GLYPH_UNKNOWN_FLAG))
-    {
-      pango_font_get_glyph_extents (font, glyph, &scratch->ink, &logical);
-      scratch->glyph = glyph;
-      scratch->logical_y = logical.y;
-      scratch->logical_height = logical.height;
-      return scratch;
-    }
-
-  g_mutex_lock (&cache->lock);
-  if (cache->entries)
-    {
-      guint i = font_glyph_extents_slot_locked (cache, glyph);
-      if (cache->entries[i].glyph == glyph)
-        {
-          *scratch = cache->entries[i];
-          g_mutex_unlock (&cache->lock);
-          return scratch;
-        }
-    }
-  g_mutex_unlock (&cache->lock);
+  gint gkey = (gint) glyph;
 
   pango_font_get_glyph_extents (font, glyph, &scratch->ink, &logical);
-  scratch->glyph = glyph;
+  scratch->glyph = gkey;
   scratch->logical_y = logical.y;
   scratch->logical_height = logical.height;
 
-  g_mutex_lock (&cache->lock);
-  if (!cache->entries)
-    font_glyph_extents_cache_alloc_locked (cache, GLYPH_EXTENTS_MIN_SIZE);
+  if (G_UNLIKELY (glyph & PANGO_GLYPH_UNKNOWN_FLAG))
+    return scratch;
 
-  guint i = font_glyph_extents_slot_locked (cache, glyph);
-  if (cache->entries[i].glyph != glyph)
+  g_mutex_lock (&cache->lock);
+
+  FontGlyphExtentsTable *t = cache->table;
+  if (!t)
     {
-      if ((cache->used + 1) * 2 > cache->size)
+      t = font_glyph_extents_table_new (GLYPH_EXTENTS_MIN_SIZE);
+      cache->used = 0;
+      g_atomic_pointer_set (&cache->table, t);
+    }
+
+  guint i = font_glyph_extents_slot_locked (t, gkey);
+  if (t->entries[i].glyph != gkey)
+    {
+      if ((cache->used + 1) * 2 > t->size)
         {
-          if (cache->size < GLYPH_EXTENTS_MAX_SIZE)
+          if (t->size < GLYPH_EXTENTS_MAX_SIZE)
             {
-              font_glyph_extents_cache_grow_locked (cache);
-              i = font_glyph_extents_slot_locked (cache, glyph);
-              cache->entries[i] = *scratch;
+              FontGlyphExtentsTable *nt = font_glyph_extents_table_new (t->size * 2);
+              nt->retired_next = t;
+              for (guint j = 0; j < t->size; j++)
+                if (t->entries[j].glyph != GLYPH_EXTENTS_FREE)
+                  {
+                    guint dst = font_glyph_extents_slot_locked (nt, t->entries[j].glyph);
+                    nt->entries[dst] = t->entries[j];
+                  }
+              i = font_glyph_extents_slot_locked (nt, gkey);
+              nt->entries[i] = *scratch;
               cache->used++;
+              g_atomic_pointer_set (&cache->table, nt);
+              t = nt;
             }
         }
       else
         {
-          cache->entries[i] = *scratch;
+          t->entries[i].ink = scratch->ink;
+          t->entries[i].logical_y = scratch->logical_y;
+          t->entries[i].logical_height = scratch->logical_height;
+          g_atomic_int_set (&t->entries[i].glyph, gkey);
           cache->used++;
         }
     }
+
+  *table_io = t;
   g_mutex_unlock (&cache->lock);
 
   return scratch;
@@ -3517,6 +3496,7 @@ layout_glyph_string_extents_range (PangoLayout      *layout G_GNUC_UNUSED,
                                    PangoRectangle   *logical_rect)
 {
   FontGlyphExtentsCache *cache;
+  FontGlyphExtentsTable *tbl;
   int x_pos = 0;
   int i;
 
@@ -3532,6 +3512,7 @@ layout_glyph_string_extents_range (PangoLayout      *layout G_GNUC_UNUSED,
     return;
 
   cache = get_font_glyph_extents_cache (font);
+  tbl = g_atomic_pointer_get (&cache->table);
 
   if (ink_rect)
     {
@@ -3552,7 +3533,32 @@ layout_glyph_string_extents_range (PangoLayout      *layout G_GNUC_UNUSED,
   for (i = start; i < end; i++)
     {
       GlyphExtentsEntry scratch;
-      const GlyphExtentsEntry *e = font_glyph_extents_lookup (cache, font, glyphs->glyphs[i].glyph, &scratch);
+      const GlyphExtentsEntry *e = NULL;
+      PangoGlyph glyph = glyphs->glyphs[i].glyph;
+
+      if (G_LIKELY (tbl != NULL && !(glyph & PANGO_GLYPH_UNKNOWN_FLAG)))
+        {
+          gint gkey = (gint) glyph;
+          guint mask = tbl->size - 1;
+          guint idx = ((guint) glyph) & mask;
+
+          for (;;)
+            {
+              gint g = g_atomic_int_get (&tbl->entries[idx].glyph);
+              if (G_LIKELY (g == gkey))
+                {
+                  e = &tbl->entries[idx];
+                  break;
+                }
+              if (g == GLYPH_EXTENTS_FREE)
+                break;
+              idx = (idx + 1) & mask;
+            }
+        }
+
+      if (G_UNLIKELY (!e))
+        e = font_glyph_extents_lookup_slow (cache, font, glyph, &scratch, &tbl);
+
       const PangoRectangle *glyph_ink = &e->ink;
       PangoGlyphGeometry *geometry = &glyphs->glyphs[i].geometry;
 
