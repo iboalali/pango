@@ -700,6 +700,8 @@ build_global_shape_key (const char          *item_text,
                         const char          *paragraph_text,
                         int                  paragraph_length,
                         const PangoAnalysis *analysis,
+                        PangoLogAttr        *log_attrs,
+                        int                  num_chars,
                         PangoShapeFlags      flags,
                         PangoShowFlags       show_flags,
                         PangoTextTransform   transform,
@@ -714,13 +716,16 @@ build_global_shape_key (const char          *item_text,
   const char *para_end = paragraph_text + paragraph_length;
   unsigned int pre_offset;
   unsigned int post_end_offset;
+  gboolean need_hyphen;
+  gboolean removes_preceding;
 
   if (item_length <= 0 || item_length > SHAPE_CACHE_MAX_ITEM_LEN)
     return FALSE;
-  if ((analysis->flags & PANGO_ANALYSIS_FLAG_NEED_HYPHEN) != 0)
-    return FALSE;
   if (transform == PANGO_TEXT_TRANSFORM_CAPITALIZE)
     return FALSE;
+
+  need_hyphen = (analysis->flags & PANGO_ANALYSIS_FLAG_NEED_HYPHEN) != 0;
+  removes_preceding = need_hyphen && log_attrs && log_attrs[num_chars].break_removes_preceding;
 
   fontmap = pango_font_get_font_map (analysis->font);
   if (!fontmap)
@@ -775,7 +780,9 @@ build_global_shape_key (const char          *item_text,
                       ((guint32) (analysis->level & 1) << 11) |
                       ((guint32) (flags & 0xf) << 12) |
                       ((guint32) (show_flags & 0xf) << 16) |
-                      ((guint32) (transform & 0x7) << 20);
+                      ((guint32) (transform & 0x7) << 20) |
+                      ((guint32) (need_hyphen ? 1 : 0) << 23) |
+                      ((guint32) (removes_preceding ? 1 : 0) << 24);
 
   guint64 h = 0xcbf29ce484222325ULL;
   h ^= (guint64) (guintptr) key->font;
@@ -1250,7 +1257,8 @@ pango_shape_internal (const char          *item_text,
       if (global_shape_cache_enabled () &&
           build_global_shape_key (item_text, item_length,
                                   paragraph_text, paragraph_length,
-                                  analysis, flags, show_flags, transform,
+                                  analysis, log_attrs, num_chars,
+                                  flags, show_flags, transform,
                                   features, num_features, &cache_key))
         {
           cache_key_valid = TRUE;
