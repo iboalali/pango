@@ -30,6 +30,7 @@
 
 #include "pango-item-private.h"
 #include "pango-font-private.h"
+#include "pango-fontmap.h"
 
 #include <hb-ot.h>
 
@@ -306,14 +307,10 @@ pango_hb_font_get_glyph_extents (hb_font_t          *font,
   return hb_font_get_glyph_extents (context->parent, glyph, extents);
 }
 
-static hb_font_t *
-pango_font_get_hb_font_for_context (PangoFont           *font,
-                                    PangoHbShapeContext *context)
+static hb_font_funcs_t *
+pango_hb_get_font_funcs (void)
 {
-  hb_font_t *hb_font;
   static hb_font_funcs_t *funcs;
-
-  hb_font = pango_font_get_hb_font (font);
 
   if (G_UNLIKELY (g_once_init_enter (&funcs)))
     {
@@ -330,11 +327,20 @@ pango_font_get_hb_font_for_context (PangoFont           *font,
       g_once_init_leave (&funcs, f);
     }
 
+  return funcs;
+}
+
+static hb_font_t *
+pango_font_get_hb_font_for_context (PangoFont           *font,
+                                    PangoHbShapeContext *context)
+{
+  hb_font_t *hb_font = pango_font_get_hb_font (font);
+
   context->font = font;
   context->parent = hb_font;
 
   hb_font = hb_font_create_sub_font (hb_font);
-  hb_font_set_funcs (hb_font, funcs, context, NULL);
+  hb_font_set_funcs (hb_font, pango_hb_get_font_funcs (), context, NULL);
 
   return hb_font;
 }
@@ -438,6 +444,494 @@ glyph_has_color (hb_font_t      *font,
 }
 
 /* }}} */
+/* {{{ Per-font cached HarfBuzz sub-font and per-fontmap shared shaping cache */
+
+static gboolean
+global_shape_cache_enabled (void)
+{
+  static gint enabled = -1;
+  gint val = g_atomic_int_get (&enabled);
+
+  if (G_UNLIKELY (val < 0))
+    {
+      val = g_strcmp0 (g_getenv ("PANGO_GLOBAL_SHAPE_CACHE"), "0") != 0 ? 1 : 0;
+      g_atomic_int_set (&enabled, val);
+    }
+
+  return val != 0;
+}
+
+typedef struct {
+  PangoHbShapeContext ctx;
+  hb_font_t *hb_font;
+  gboolean is_color;
+} FontShapeData;
+
+static void
+font_shape_data_free (gpointer p)
+{
+  FontShapeData *d = p;
+  hb_font_destroy (d->hb_font);
+  g_slice_free (FontShapeData, d);
+}
+
+static FontShapeData *
+get_font_shape_data (PangoFont *font)
+{
+  static GQuark quark = 0;
+  FontShapeData *data;
+
+  if (G_UNLIKELY (!quark))
+    quark = g_quark_from_static_string ("pango-font-shape-data");
+
+retry:
+  data = g_object_get_qdata (G_OBJECT (font), quark);
+  if (G_UNLIKELY (!data))
+    {
+      hb_font_t *parent = pango_font_get_hb_font (font);
+      data = g_slice_new (FontShapeData);
+      data->ctx.font = font;
+      data->ctx.parent = parent;
+      data->ctx.show_flags = 0;
+      data->hb_font = hb_font_create_sub_font (parent);
+      hb_font_set_funcs (data->hb_font, pango_hb_get_font_funcs (), &data->ctx, NULL);
+      hb_font_make_immutable (data->hb_font);
+      data->is_color = font_has_color (parent);
+
+      if (!g_object_replace_qdata (G_OBJECT (font), quark, NULL,
+                                   data, font_shape_data_free, NULL))
+        {
+          font_shape_data_free (data);
+          goto retry;
+        }
+    }
+
+  return data;
+}
+
+#define SHAPE_CACHE_SHARDS       16
+#define SHAPE_CACHE_SETS         64
+#define SHAPE_CACHE_WAYS         4
+#define SHAPE_CACHE_SHARD_BYTES  (256 * 1024)
+#define SHAPE_CACHE_MAX_ITEM_LEN 1024
+#define SHAPE_CACHE_CTX_CHARS    8
+
+typedef struct {
+  PangoFont *font;
+  PangoLanguage *language;
+  guint64 hash;
+  guint32 packed_flags;
+  guint32 alloc_bytes;
+  guint16 pre_len;
+  guint16 item_len;
+  guint16 post_len;
+  guint16 num_features;
+  int num_glyphs;
+  /* Contiguous tail (8-byte aligned):
+   *   PangoGlyphInfo glyphs[num_glyphs]
+   *   int            log_clusters[num_glyphs]
+   *   hb_feature_t   features[num_features]
+   *   char           text[pre_len + item_len + post_len]
+   */
+} GlobalShapeEntry;
+
+typedef struct {
+  GlobalShapeEntry *ways[SHAPE_CACHE_WAYS];
+  guint8 lru[SHAPE_CACHE_WAYS]; /* indices 0..WAYS-1, lru[0] = MRU */
+} ShapeCacheSet;
+
+typedef struct {
+  GMutex lock;
+  guint serial;
+  gsize used_bytes;
+  ShapeCacheSet sets[SHAPE_CACHE_SETS];
+} ShapeCacheShard;
+
+typedef struct {
+  ShapeCacheShard shards[SHAPE_CACHE_SHARDS];
+} GlobalShapeCache;
+
+static inline PangoGlyphInfo *
+entry_glyphs (GlobalShapeEntry *e)
+{
+  return (PangoGlyphInfo *) (void *) ((char *) e + ((sizeof (GlobalShapeEntry) + 7) & ~(gsize) 7));
+}
+
+static inline int *
+entry_clusters (GlobalShapeEntry *e)
+{
+  return (int *) (void *) (entry_glyphs (e) + e->num_glyphs);
+}
+
+static inline hb_feature_t *
+entry_features (GlobalShapeEntry *e)
+{
+  return (hb_feature_t *) (void *) (entry_clusters (e) + e->num_glyphs);
+}
+
+static inline char *
+entry_text (GlobalShapeEntry *e)
+{
+  return (char *) (void *) (entry_features (e) + e->num_features);
+}
+
+static void
+global_shape_entry_free (GlobalShapeEntry *e)
+{
+  if (!e)
+    return;
+  if (e->font)
+    g_object_unref (e->font);
+  g_free (e);
+}
+
+static void
+shape_cache_shard_clear_locked (ShapeCacheShard *shard)
+{
+  for (guint s = 0; s < SHAPE_CACHE_SETS; s++)
+    {
+      for (guint w = 0; w < SHAPE_CACHE_WAYS; w++)
+        {
+          global_shape_entry_free (shard->sets[s].ways[w]);
+          shard->sets[s].ways[w] = NULL;
+          shard->sets[s].lru[w] = w;
+        }
+    }
+  shard->used_bytes = 0;
+}
+
+static void
+global_shape_cache_free (gpointer p)
+{
+  GlobalShapeCache *cache = p;
+  for (guint i = 0; i < SHAPE_CACHE_SHARDS; i++)
+    {
+      shape_cache_shard_clear_locked (&cache->shards[i]);
+      g_mutex_clear (&cache->shards[i].lock);
+    }
+  g_free (cache);
+}
+
+static GlobalShapeCache *
+get_global_shape_cache (PangoFontMap *fontmap)
+{
+  static GQuark quark = 0;
+  GlobalShapeCache *cache;
+
+  if (G_UNLIKELY (!quark))
+    quark = g_quark_from_static_string ("pango-global-shape-cache");
+
+retry:
+  cache = g_object_get_qdata (G_OBJECT (fontmap), quark);
+  if (G_UNLIKELY (!cache))
+    {
+      guint serial = pango_font_map_get_serial (fontmap);
+      cache = g_new0 (GlobalShapeCache, 1);
+      for (guint i = 0; i < SHAPE_CACHE_SHARDS; i++)
+        {
+          g_mutex_init (&cache->shards[i].lock);
+          cache->shards[i].serial = serial;
+          for (guint s = 0; s < SHAPE_CACHE_SETS; s++)
+            for (guint w = 0; w < SHAPE_CACHE_WAYS; w++)
+              cache->shards[i].sets[s].lru[w] = w;
+        }
+      if (!g_object_replace_qdata (G_OBJECT (fontmap), quark, NULL,
+                                   cache, global_shape_cache_free, NULL))
+        {
+          global_shape_cache_free (cache);
+          goto retry;
+        }
+    }
+
+  return cache;
+}
+
+static inline guint64
+hash_mix64 (guint64 h)
+{
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  h *= 0xc4ceb9fe1a85ec53ULL;
+  h ^= h >> 33;
+  return h;
+}
+
+static inline guint64
+hash_bytes (guint64 h, const void *data, gsize len)
+{
+  const guchar *p = data;
+  while (len >= 8)
+    {
+      guint64 v;
+      memcpy (&v, p, 8);
+      h ^= v;
+      h *= 0x100000001b3ULL;
+      p += 8;
+      len -= 8;
+    }
+  while (len > 0)
+    {
+      h ^= *p++;
+      h *= 0x100000001b3ULL;
+      len--;
+    }
+  return h;
+}
+
+typedef struct {
+  PangoFontMap *fontmap;
+  PangoFont *font;
+  PangoLanguage *language;
+  guint serial;
+  guint64 hash;
+  guint32 packed_flags;
+  const char *ctx_start;
+  guint16 pre_len;
+  guint16 item_len;
+  guint16 post_len;
+  guint16 num_features;
+  hb_feature_t norm_features[32];
+} GlobalShapeKey;
+
+static gboolean
+build_global_shape_key (const char          *item_text,
+                        int                  item_length,
+                        const char          *paragraph_text,
+                        int                  paragraph_length,
+                        const PangoAnalysis *analysis,
+                        PangoShapeFlags      flags,
+                        PangoShowFlags       show_flags,
+                        PangoTextTransform   transform,
+                        const hb_feature_t  *features,
+                        guint                num_features,
+                        GlobalShapeKey      *key)
+{
+  PangoFontMap *fontmap;
+  const char *pre_start;
+  const char *post_end;
+  const char *item_end = item_text + item_length;
+  const char *para_end = paragraph_text + paragraph_length;
+  unsigned int pre_offset;
+  unsigned int post_end_offset;
+
+  if (item_length <= 0 || item_length > SHAPE_CACHE_MAX_ITEM_LEN)
+    return FALSE;
+  if ((analysis->flags & PANGO_ANALYSIS_FLAG_NEED_HYPHEN) != 0)
+    return FALSE;
+  if (transform == PANGO_TEXT_TRANSFORM_CAPITALIZE)
+    return FALSE;
+
+  fontmap = pango_font_get_font_map (analysis->font);
+  if (!fontmap)
+    return FALSE;
+
+  /* Collect up to SHAPE_CACHE_CTX_CHARS codepoints of pre/post context */
+  pre_start = item_text;
+  if (pre_start > paragraph_text)
+    {
+      int left = SHAPE_CACHE_CTX_CHARS;
+      while (pre_start > paragraph_text && left-- > 0)
+        pre_start = g_utf8_prev_char (pre_start);
+    }
+
+  post_end = item_end;
+  if (post_end < para_end)
+    {
+      int right = SHAPE_CACHE_CTX_CHARS;
+      while (post_end < para_end && right-- > 0)
+        post_end = g_utf8_next_char (post_end);
+      if (post_end > para_end)
+        post_end = para_end;
+    }
+
+  pre_offset = (unsigned int) (pre_start - paragraph_text);
+  post_end_offset = (unsigned int) (post_end - paragraph_text);
+
+  key->fontmap = fontmap;
+  key->font = analysis->font;
+  key->language = analysis->language;
+  key->serial = pango_font_map_get_serial (fontmap);
+  key->ctx_start = pre_start;
+  key->pre_len = (guint16) (item_text - pre_start);
+  key->item_len = (guint16) item_length;
+  key->post_len = (guint16) (post_end - item_end);
+
+  /* Normalize feature ranges relative to pre_start */
+  guint out_nf = 0;
+  for (guint i = 0; i < num_features; i++)
+    {
+      hb_feature_t f = features[i];
+      if (f.end <= pre_offset || f.start >= post_end_offset)
+        continue;
+      f.start = (f.start <= pre_offset) ? 0 : (f.start - pre_offset);
+      f.end = (f.end >= post_end_offset) ? G_MAXUINT : (f.end - pre_offset);
+      key->norm_features[out_nf++] = f;
+    }
+  key->num_features = (guint16) out_nf;
+
+  key->packed_flags = ((guint32) (analysis->script & 0xff)) |
+                      ((guint32) (analysis->gravity & 0x7) << 8) |
+                      ((guint32) (analysis->level & 1) << 11) |
+                      ((guint32) (flags & 0xf) << 12) |
+                      ((guint32) (show_flags & 0xf) << 16) |
+                      ((guint32) (transform & 0x7) << 20);
+
+  guint64 h = 0xcbf29ce484222325ULL;
+  h ^= (guint64) (guintptr) key->font;
+  h *= 0x100000001b3ULL;
+  h ^= (guint64) (guintptr) key->language;
+  h *= 0x100000001b3ULL;
+  h ^= ((guint64) key->packed_flags << 32) |
+       ((guint64) key->pre_len << 20) |
+       ((guint64) key->item_len << 8) |
+       ((guint64) key->post_len);
+  h *= 0x100000001b3ULL;
+  h = hash_bytes (h, key->ctx_start, (gsize) key->pre_len + key->item_len + key->post_len);
+  if (out_nf > 0)
+    h = hash_bytes (h, key->norm_features, out_nf * sizeof (hb_feature_t));
+  key->hash = hash_mix64 (h);
+  return TRUE;
+}
+
+static gboolean
+global_shape_cache_lookup (const GlobalShapeKey *key,
+                           PangoGlyphString     *glyphs)
+{
+  GlobalShapeCache *cache = get_global_shape_cache (key->fontmap);
+  ShapeCacheShard *shard = &cache->shards[key->hash & (SHAPE_CACHE_SHARDS - 1)];
+  guint set_idx = (guint) ((key->hash >> 4) & (SHAPE_CACHE_SETS - 1));
+  gsize total_text = (gsize) key->pre_len + key->item_len + key->post_len;
+
+  g_mutex_lock (&shard->lock);
+  if (G_UNLIKELY (shard->serial != key->serial))
+    {
+      shape_cache_shard_clear_locked (shard);
+      shard->serial = key->serial;
+      g_mutex_unlock (&shard->lock);
+      return FALSE;
+    }
+
+  ShapeCacheSet *set = &shard->sets[set_idx];
+  for (guint pos = 0; pos < SHAPE_CACHE_WAYS; pos++)
+    {
+      guint w = set->lru[pos];
+      GlobalShapeEntry *e = set->ways[w];
+      if (!e || e->hash != key->hash)
+        continue;
+      if (e->font == key->font &&
+          e->language == key->language &&
+          e->packed_flags == key->packed_flags &&
+          e->pre_len == key->pre_len &&
+          e->item_len == key->item_len &&
+          e->post_len == key->post_len &&
+          e->num_features == key->num_features &&
+          memcmp (entry_text (e), key->ctx_start, total_text) == 0 &&
+          (key->num_features == 0 ||
+           memcmp (entry_features (e), key->norm_features,
+                   key->num_features * sizeof (hb_feature_t)) == 0))
+        {
+          if (pos != 0)
+            {
+              memmove (&set->lru[1], &set->lru[0], pos);
+              set->lru[0] = (guint8) w;
+            }
+          pango_glyph_string_set_size (glyphs, e->num_glyphs);
+          memcpy (glyphs->glyphs, entry_glyphs (e),
+                  (gsize) e->num_glyphs * sizeof (PangoGlyphInfo));
+          memcpy (glyphs->log_clusters, entry_clusters (e),
+                  (gsize) e->num_glyphs * sizeof (int));
+          g_mutex_unlock (&shard->lock);
+          return TRUE;
+        }
+    }
+
+  g_mutex_unlock (&shard->lock);
+  return FALSE;
+}
+
+static void
+global_shape_cache_insert (const GlobalShapeKey   *key,
+                           const PangoGlyphString *glyphs)
+{
+  if (glyphs->num_glyphs <= 0)
+    return;
+
+  gsize header_bytes = (sizeof (GlobalShapeEntry) + 7) & ~(gsize) 7;
+  gsize glyphs_bytes = (gsize) glyphs->num_glyphs * (sizeof (PangoGlyphInfo) + sizeof (int));
+  gsize feat_bytes = (gsize) key->num_features * sizeof (hb_feature_t);
+  gsize text_bytes = (gsize) key->pre_len + key->item_len + key->post_len;
+  gsize total_bytes = header_bytes + glyphs_bytes + feat_bytes + text_bytes;
+
+  if (total_bytes > SHAPE_CACHE_SHARD_BYTES / 4)
+    return;
+
+  GlobalShapeEntry *e = g_malloc (total_bytes);
+  e->font = g_object_ref (key->font);
+  e->language = key->language;
+  e->hash = key->hash;
+  e->packed_flags = key->packed_flags;
+  e->alloc_bytes = (guint32) total_bytes;
+  e->pre_len = key->pre_len;
+  e->item_len = key->item_len;
+  e->post_len = key->post_len;
+  e->num_features = key->num_features;
+  e->num_glyphs = glyphs->num_glyphs;
+
+  memcpy (entry_glyphs (e), glyphs->glyphs,
+          (gsize) glyphs->num_glyphs * sizeof (PangoGlyphInfo));
+  memcpy (entry_clusters (e), glyphs->log_clusters,
+          (gsize) glyphs->num_glyphs * sizeof (int));
+  if (key->num_features > 0)
+    memcpy (entry_features (e), key->norm_features, feat_bytes);
+  memcpy (entry_text (e), key->ctx_start, text_bytes);
+
+  GlobalShapeCache *cache = get_global_shape_cache (key->fontmap);
+  ShapeCacheShard *shard = &cache->shards[key->hash & (SHAPE_CACHE_SHARDS - 1)];
+  guint set_idx = (guint) ((key->hash >> 4) & (SHAPE_CACHE_SETS - 1));
+
+  g_mutex_lock (&shard->lock);
+  if (G_UNLIKELY (shard->serial != key->serial))
+    {
+      shape_cache_shard_clear_locked (shard);
+      shard->serial = key->serial;
+    }
+
+  /* Evict LRU slot in this set */
+  ShapeCacheSet *set = &shard->sets[set_idx];
+  guint victim_w = set->lru[SHAPE_CACHE_WAYS - 1];
+  if (set->ways[victim_w])
+    {
+      shard->used_bytes -= set->ways[victim_w]->alloc_bytes;
+      global_shape_entry_free (set->ways[victim_w]);
+    }
+  set->ways[victim_w] = e;
+  shard->used_bytes += total_bytes;
+  memmove (&set->lru[1], &set->lru[0], SHAPE_CACHE_WAYS - 1);
+  set->lru[0] = (guint8) victim_w;
+
+  /* Enforce strict per-shard byte budget */
+  if (G_UNLIKELY (shard->used_bytes > SHAPE_CACHE_SHARD_BYTES))
+    {
+      for (guint s = 0; s < SHAPE_CACHE_SETS && shard->used_bytes > SHAPE_CACHE_SHARD_BYTES; s++)
+        {
+          if (s == set_idx)
+            continue;
+          ShapeCacheSet *es = &shard->sets[s];
+          guint ew = es->lru[SHAPE_CACHE_WAYS - 1];
+          if (es->ways[ew])
+            {
+              shard->used_bytes -= es->ways[ew]->alloc_bytes;
+              global_shape_entry_free (es->ways[ew]);
+              es->ways[ew] = NULL;
+            }
+        }
+    }
+
+  g_mutex_unlock (&shard->lock);
+}
+
+/* }}} */
 
 static void
 pango_hb_shape (const char          *item_text,
@@ -448,11 +942,16 @@ pango_hb_shape (const char          *item_text,
                 PangoLogAttr        *log_attrs,
                 int                  num_chars,
                 PangoGlyphString    *glyphs,
-                PangoShapeFlags      flags)
+                PangoShapeFlags      flags,
+                PangoShowFlags       show_flags,
+                PangoTextTransform   transform,
+                const hb_feature_t  *features,
+                guint                num_features)
 {
   PangoHbShapeContext context = { 0, };
   hb_buffer_flags_t hb_buffer_flags;
   hb_font_t *hb_font;
+  gboolean destroy_hb_font = FALSE;
   hb_buffer_t *hb_buffer;
   hb_direction_t hb_direction;
   gboolean free_buffer;
@@ -461,21 +960,28 @@ pango_hb_shape (const char          *item_text,
   int last_cluster;
   guint i, num_glyphs;
   unsigned int item_offset = item_text - paragraph_text;
-  hb_feature_t features[32];
-  unsigned int num_features = 0;
   PangoGlyphInfo *infos;
-  PangoTextTransform transform;
   int hyphen_index;
   gboolean font_is_color;
 
   g_return_if_fail (analysis != NULL);
   g_return_if_fail (analysis->font != NULL);
 
-  context.show_flags = find_show_flags (analysis);
-  hb_font = pango_font_get_hb_font_for_context (analysis->font, &context);
-  hb_buffer = acquire_buffer (&free_buffer);
+  if (show_flags == 0 && global_shape_cache_enabled ())
+    {
+      FontShapeData *fsd = get_font_shape_data (analysis->font);
+      hb_font = fsd->hb_font;
+      font_is_color = fsd->is_color;
+    }
+  else
+    {
+      context.show_flags = show_flags;
+      hb_font = pango_font_get_hb_font_for_context (analysis->font, &context);
+      destroy_hb_font = TRUE;
+      font_is_color = font_has_color (hb_font);
+    }
 
-  transform = find_text_transform (analysis);
+  hb_buffer = acquire_buffer (&free_buffer);
 
   hb_direction = PANGO_GRAVITY_IS_VERTICAL (analysis->gravity) ? HB_DIRECTION_TTB : HB_DIRECTION_LTR;
   if (analysis->level % 2)
@@ -492,7 +998,7 @@ pango_hb_shape (const char          *item_text,
   if (flags & PANGO_SHAPE_NOT_END_OF_PARAGRAPH)
     hb_buffer_flags &= ~HB_BUFFER_FLAG_EOT;
 
-  if (context.show_flags & PANGO_SHOW_IGNORABLES)
+  if (show_flags & PANGO_SHOW_IGNORABLES)
     hb_buffer_flags |= HB_BUFFER_FLAG_PRESERVE_DEFAULT_IGNORABLES;
 
   /* setup buffer */
@@ -591,8 +1097,6 @@ pango_hb_shape (const char          *item_text,
         hb_buffer_add (hb_buffer, '-', hyphen_index);
     }
 
-  pango_analysis_collect_features (analysis, features, G_N_ELEMENTS (features), &num_features);
-
   hb_shape (hb_font, hb_buffer, features, num_features);
 
   if (PANGO_GRAVITY_IS_IMPROPER (analysis->gravity))
@@ -604,7 +1108,6 @@ pango_hb_shape (const char          *item_text,
   pango_glyph_string_set_size (glyphs, num_glyphs);
   infos = glyphs->glyphs;
   last_cluster = -1;
-  font_is_color = font_has_color (hb_font);
 
   for (i = 0; i < num_glyphs; i++)
     {
@@ -640,7 +1143,8 @@ pango_hb_shape (const char          *item_text,
       }
 
   release_buffer (hb_buffer, free_buffer);
-  hb_font_destroy (hb_font);
+  if (destroy_hb_font)
+    hb_font_destroy (hb_font);
 }
 
 /* }}} */
@@ -731,16 +1235,40 @@ pango_shape_internal (const char          *item_text,
   g_return_if_fail (paragraph_text <= item_text);
   g_return_if_fail (paragraph_text + paragraph_length >= item_text + item_length);
 
+  gboolean cache_key_valid = FALSE;
+  GlobalShapeKey cache_key;
+
   if (analysis->font)
     {
+      PangoShowFlags show_flags = find_show_flags (analysis);
+      PangoTextTransform transform = find_text_transform (analysis);
+      hb_feature_t features[32];
+      guint num_features = 0;
+
+      pango_analysis_collect_features (analysis, features, G_N_ELEMENTS (features), &num_features);
+
+      if (global_shape_cache_enabled () &&
+          build_global_shape_key (item_text, item_length,
+                                  paragraph_text, paragraph_length,
+                                  analysis, flags, show_flags, transform,
+                                  features, num_features, &cache_key))
+        {
+          cache_key_valid = TRUE;
+          if (global_shape_cache_lookup (&cache_key, glyphs))
+            return;
+        }
+
       pango_hb_shape (item_text, item_length,
                       paragraph_text, paragraph_length,
                       analysis,
                       log_attrs, num_chars,
-                      glyphs, flags);
+                      glyphs, flags,
+                      show_flags, transform,
+                      features, num_features);
 
       if (G_UNLIKELY (glyphs->num_glyphs == 0))
         {
+          cache_key_valid = FALSE;
           /* If a font has been correctly chosen, but no glyphs are output,
            * there's probably something wrong with the font.
            *
@@ -876,6 +1404,9 @@ pango_shape_internal (const char          *item_text,
             }
         }
     }
+
+  if (cache_key_valid && glyphs->num_glyphs > 0)
+    global_shape_cache_insert (&cache_key, glyphs);
 }
 
 /* }}} */
